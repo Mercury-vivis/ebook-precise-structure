@@ -237,11 +237,11 @@ def make_engine_paddle(args):
 
 
 def _paddle_page(arr, args):
-    """paddle 后端单页：返回 (text, dropped)。"""
+    """paddle 后端单页：返回 (text, dropped, scores)。scores = 入选行的置信度。"""
     out = _G["eng"].predict(arr)
     rec_texts = (out[0].get("rec_texts") or []) if out else []
     rec_scores = (out[0].get("rec_scores") or []) if out else []
-    lines, dropped = [], 0
+    lines, kept, dropped = [], [], 0
     for txt, score in zip(rec_texts, rec_scores):
         txt = (txt or "").strip()
         if not txt:
@@ -254,7 +254,8 @@ def _paddle_page(arr, args):
             dropped += 1
             continue
         lines.append(txt)
-    return "\n".join(lines), dropped
+        kept.append(s)
+    return "\n".join(lines), dropped, kept
 
 
 def _resolve_backend():
@@ -286,13 +287,20 @@ def _init_worker(args):
 
 
 def _do_page(phys):
+    """单页 OCR，返回 (phys, text, dropped, n_lines, avg_score, min_score)。
+
+    页级均分是 Q4 的关键产物：原先置信度只用于「低于 min_score 就丢行」，丢完即弃，
+    于是整本书哪里扫得糊、哪里该优先回看原图，事后无从查起——只能在 04 里翻错字。
+    avg_score / min_score 为 None 表示本页走了缓存或没识别出行，不参与统计。
+    """
     args = _G["args"]
     cfp = os.path.join(args.cache, f"p{phys}.txt")
     if args.resume and os.path.exists(cfp):
-        return phys, open(cfp, encoding="utf-8").read(), 0
+        return phys, open(cfp, encoding="utf-8").read(), 0, None, None, None
     arr = load_page_image(_G["doc"], phys, args.dpi, args.scale)
+    scores = []
     if _G.get("backend") == "paddle":
-        text, dropped = _paddle_page(arr, args)
+        text, dropped, scores = _paddle_page(arr, args)
     else:
         res, _el = _G["eng"](arr)
         lines = []
@@ -309,10 +317,53 @@ def _do_page(phys):
                 dropped += 1
                 continue
             lines.append(txt)
+            scores.append(score)
         text = "\n".join(lines)
     with open(cfp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    return phys, text, dropped
+    avg = sum(scores) / len(scores) if scores else None
+    mn = min(scores) if scores else None
+    return phys, text, dropped, len(scores), avg, mn
+
+
+def _write_quality(work, page_scores, warn, suffix=""):
+    """落 OCR 页级置信度台账 + 低分页清单，返回低分页数。
+
+    两份产物分工：
+      - `ocr_page_scores{suffix}.tsv`：逐页机器可读台账，全量、不删页（下游可再筛）；
+      - `ocr_lowscore_pages{suffix}.md`：**给人看**的低分页清单，派工 brief 直接注入，
+        让精读组先去这几页核对原图，而不是全书逐页平均用力。
+    """
+    if not page_scores:
+        return 0
+    tsv = os.path.join(work, f"ocr_page_scores{suffix}.tsv")
+    with open(tsv, "w", encoding="utf-8", newline="\n") as f:
+        f.write("phys\tn_lines\tdropped\tavg_score\tmin_score\tlow\n")
+        for p in sorted(page_scores):
+            n, avg, mn, d = page_scores[p]
+            low = 1 if (avg is not None and avg < warn) else 0
+            f.write(f"{p}\t{n if n is not None else ''}\t{d}\t"
+                    f"{'' if avg is None else f'{avg:.4f}'}\t"
+                    f"{'' if mn is None else f'{mn:.4f}'}\t{low}\n")
+    scored = {p: v for p, v in page_scores.items() if v[1] is not None}
+    lows = sorted([(v[1], p, v[0], v[2]) for p, v in scored.items() if v[1] < warn])
+    md = [f"# OCR 页级置信度（阈值 {warn:.2f}）", "",
+          f"> 全书 {len(scored)} 页有置信度数据，其中 **{len(lows)} 页均分低于 {warn:.2f}**。",
+          "> 均分低不等于该页必有错，但**错字密度显著更高**：请优先回看这几页原图再定稿，",
+          "> 逐页台账见同目录 `ocr_page_scores" + suffix + ".tsv`。",
+          "> 说明：净空页/纯图页无识别行，不进统计；走过 --resume 缓存的页也无分数（当时未记录）。", ""]
+    if lows:
+        md += ["| 序 | phys | 行数 | 均分 | 最低分 |", "|---|---|---|---|---|"]
+        for i, (avg, p, n, mn) in enumerate(lows[:40], 1):
+            md.append(f"| {i} | {p} | {n} | {avg:.3f} | {mn:.3f} |")
+        if len(lows) > 40:
+            md.append(f"\n（另有 {len(lows) - 40} 页未列，见 tsv）")
+    else:
+        md.append("✅ 无低于阈值的页。")
+    with open(os.path.join(work, f"ocr_lowscore_pages{suffix}.md"),
+              "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(md) + "\n")
+    return len(lows)
 
 
 def main():
@@ -336,6 +387,8 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 页（调试用）")
     ap.add_argument("--resume", action="store_true", help="跳过已缓存页")
     ap.add_argument("--min-score", type=float, default=0.0, help="丢弃置信度低于此值的行")
+    ap.add_argument("--low-score-warn", type=float, default=0.90,
+                    help="页级均分低于此值即进低分页清单（默认 0.90；只进清单、不丢内容）")
     args = ap.parse_args()
 
     if args.backend == "auto":
@@ -358,21 +411,24 @@ def main():
 
     t0 = time.time()
     results = {}
+    page_scores = {}
     total_dropped = 0
     if args.workers and args.workers > 1:
         import multiprocessing as mp
         with mp.Pool(args.workers, initializer=_init_worker, initargs=(args,)) as pool:
             done = 0
-            for phys, text, d in pool.imap_unordered(_do_page, targets, chunksize=1):
+            for phys, text, d, n, avg, mn in pool.imap_unordered(_do_page, targets, chunksize=1):
                 results[phys] = text
+                page_scores[phys] = (n, avg, mn, d)
                 total_dropped += d
                 done += 1
                 print(f"[{done}/{len(targets)}] phys={phys} chars={len(text)}", flush=True)
     else:
         _init_worker(args)
         for i, phys in enumerate(targets, 1):
-            phys, text, d = _do_page(phys)
+            phys, text, d, n, avg, mn = _do_page(phys)
             results[phys] = text
+            page_scores[phys] = (n, avg, mn, d)
             total_dropped += d
             print(f"[{i}/{len(targets)}] phys={phys} chars={len(text)}", flush=True)
 
@@ -400,6 +456,11 @@ def main():
     if args.min_score > 0:
         print(f"⚠ 低分丢弃行数：{total_dropped}（min_score={args.min_score}，这些行未进入底本；"
               f"若占比偏高说明引擎对该页置信度低，建议降低 min_score 或换引擎重跑）")
+    n_low = _write_quality(args.work, page_scores, args.low_score_warn, suffix)
+    if page_scores:
+        print(f"OCR 页级置信度：{len([1 for v in page_scores.values() if v[1] is not None])} 页有分，"
+              f"低于 {args.low_score_warn:.2f} 的 {n_low} 页已列 work/ocr_lowscore_pages{suffix}.md"
+              f"（派工 brief 会带上这份清单）")
 
 
 if __name__ == "__main__":

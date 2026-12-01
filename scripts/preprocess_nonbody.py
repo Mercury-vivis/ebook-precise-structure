@@ -21,7 +21,12 @@
 # （正文段末短行被通栏过滤剔出、分布连续），全书层正文行绝对数够、双峰可分。
 # 修 v1.31.0 全局中位数在注文占半书时落到注文层的盲区。
 # 已知物理边界（不自动识别）：同视觉行大小字混排（嵌行夹批，OCR 检测层已融合）、
-# 同字号整理本（校记/转写批注行内）——见 SKILL.md §3F。
+# 同字号整理本（校记/转写批注行内）、竖版排版——见 SKILL.md §3F。
+# 竖版（v1.33.0）：横版通栏/字号判据不成立（实测春秋左传注通栏行 0%、判注全空，
+# 史记竖版判出的「注」几乎全是版权页）。检测到竖版即按原文输出、不加标记，并
+# 提示改用 00g_mark_footnotes.py 出候选清单人工复核——宁可零标记，不可假标记。
+# 上游 comm（三家注标志词）是语义判定，优先于任何几何规则；note **不采**判注
+# 依据（其语义是「小字/孤立块」，实测抓的是作者署名与 CIP 版权页）。
 #
 # 易用性筛选原则：只做真正影响正文阅读的——仅行内批注需标识；独立成段或
 # 已自然区分的不做标识，避免过度标记影响阅读。
@@ -91,6 +96,47 @@ PDF_COLOR_THRESHOLD = 50
 PDF_MARGIN_RATIO = 0.15
 # 眉批判定：小字块顶部 y < 页高 × 此比例
 PDF_TOP_RATIO = 0.08
+
+
+def detect_vertical(blocks):
+    """竖版排版判定。返回 (是否竖版, 判据说明)。
+
+    竖版 OCR 的 blocks 每块都带 col（列序号）或 note/comm 的实值，横版不带——
+    这是最硬的信号；键值为 null 不算（见下方注释）。无实值字段时退回几何：
+    竖版文本块高远大于宽（一列竖排多字，bbox 高≥宽×3），横版一行宽远大于高。
+
+    为什么必须单独判出来：本文件的判据（通栏行过滤 PDF_FULL_WIDTH_RATIO、字号
+    锚定、版心四界）全部建立在横排版式上。竖版一列宽约一个字，全书没有一行满足
+    「宽≥页宽×0.4」，锚落到异常值、阈值整体失效。实测春秋左传注（竖）通栏行
+    占比 0.0%、判定 100% 正文（零识别），史记第 1 册（竖）仅 2.6% 通栏、判出的
+    「注」几乎全是版权页。失效时**不能装作识别过了**——必须显式告知并分流。
+    """
+    # 判「键有实值」而非「键存在」：00_ingest_bookocr.py 明确区分「上游缺键」
+    # 与「上游给了 null」，若这里见键就判竖版，一本横版书只要上游补了
+    # note=null 就会被静默判成竖版、几何判注整本关掉（不报错、只是零识别）。
+    # 竖版上游每块恒带 note/comm(bool，含 false) 与 col(含 0)，is not None 全覆盖。
+    if any(b.get("col") is not None or b.get("note") is not None
+           or b.get("comm") is not None for b in blocks):
+        return True, "上游 blocks 带 col/note/comm 实值字段（竖版 OCR 专有）"
+    ratios = []
+    for b in blocks:
+        bbox = b.get("bbox")
+        text = str(b.get("text", "")).strip()
+        if not (isinstance(bbox, (list, tuple)) and len(bbox) >= 4 and text):
+            continue
+        try:
+            w = float(bbox[2]) - float(bbox[0])
+            h = float(bbox[3]) - float(bbox[1])
+        except (TypeError, ValueError):
+            continue
+        if w > 0 and h > 0 and len(text) >= 4:
+            ratios.append(h / w)
+    if len(ratios) >= 20:
+        ratios.sort()
+        med = ratios[len(ratios) // 2]
+        if med >= 3.0:
+            return True, f"文本块高/宽中位比 {med:.1f}≥3（竖排）"
+    return False, ""
 
 
 def parse_css_classes(css_text):
@@ -304,6 +350,78 @@ def classify_nonbody(size, color, bbox, page_w, page_h, anchor,
     return "zhu"
 
 
+def page_valid(pbs):
+    """页内有效行：[(block, bbox 或 None)]。"""
+    valid = []
+    for b in pbs:
+        if not str(b.get("text", "")).strip():
+            continue
+        bbox = b.get("bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+            try:
+                valid.append((b, [float(v) for v in bbox[:4]]))
+                continue
+            except (TypeError, ValueError):
+                pass
+        valid.append((b, None))
+    return valid
+
+
+def _pct(vals, p):
+    """分位数（p∈[0,1]），空序列返回 None。"""
+    if not vals:
+        return None
+    sv = sorted(vals)
+    return sv[min(int(p * (len(sv) - 1) + 0.5), len(sv) - 1)]
+
+
+def compute_frame(pages):
+    """全书正文锚与版心四界（纯函数，PDF 模式与 00g_mark_footnotes 共用）。
+
+    pages: {phys: [block]}。返回 dict(anchor, body_x1, body_x2, body_y_top,
+    body_y_bot, ref_w)；无有效字号时 anchor=None。
+
+    为何必须共用：判注的几何口径（通栏过滤比例、锚定聚类、版心四界分位）一旦
+    两处各写一份，改一处忘另一处，就会出现「preprocess 认出注文、00g 认不出」
+    这类静默漂移——正是判据分叉的典型后果。
+
+    ── 全书正文锚（2026-10-16 实测改定）────────────────────────────────
+    单页锚定在注占多数的页原理性失效：正文段末短行被通栏过滤剔除后页内
+    正文簇可能只剩 1 行，且正文/注文字号分布连续（行高噪声 + 行内混排），
+    页内聚类锚会落到注文层（十一家注 phys=1 实测锚 29、零识别）。全书层
+    面正文行绝对数足够，双峰可分——故全书通栏行聚类一次定锚，各页共用
+    （同书正文字号恒定；v1.31.0 的全书中位数方向正确，此处换聚类+合格簇）。
+
+    ── 版心四界：全书通栏行分位数估计 ──────────────────────────────────
+    P2/P98 横界防单行异常；P5/P95 纵界。真侧批/页码在版心外；段末短行贴
+    版心内缘不算页边；书眉/页脚带=版心 y 界外（2026-10-16 szyz 段末行误判、
+    laozi 书眉 y1=173>8%页高 两例实测后改定）。
+    """
+    all_valid = [(b, bb) for pbs in pages.values() for b, bb in page_valid(pbs)]
+    all_full = [(b, bb) for b, bb in all_valid if bb]
+    if not all_full:
+        return {"anchor": None, "body_x1": None, "body_x2": None,
+                "body_y_top": None, "body_y_bot": None, "ref_w": None}
+    ref_w = max(bb[2] for _, bb in all_full)
+    full_pairs = [(float(b["size"]), len(str(b.get("text", "")).strip()))
+                  for b, bb in all_full
+                  if isinstance(b.get("size"), (int, float))
+                  and (bb[2] - bb[0]) >= ref_w * PDF_FULL_WIDTH_RATIO]
+    anchor = cluster_anchor(full_pairs) if full_pairs else None
+    if anchor is None:
+        pairs = [(float(b["size"]), len(str(b.get("text", "")).strip()))
+                 for b, _ in all_valid if isinstance(b.get("size"), (int, float))]
+        anchor = cluster_anchor(pairs)
+    return {
+        "anchor": anchor,
+        "body_x1": _pct([bb[0] for _, bb in all_full], 0.02),
+        "body_x2": _pct([bb[2] for _, bb in all_full], 0.98),
+        "body_y_top": _pct([bb[1] for _, bb in all_full], 0.05),
+        "body_y_bot": _pct([bb[3] for _, bb in all_full], 0.95),
+        "ref_w": ref_w,
+    }
+
+
 def process_pdf_jsonl(jsonl_path, text_out):
     """PDF 格式模式：读取带格式 JSONL（行级或块级粒度均可），按页正文锚定识别
     批注〖批〗与注文〖注〗，输出带标记文本。"""
@@ -326,6 +444,28 @@ def process_pdf_jsonl(jsonl_path, text_out):
     for b in blocks:
         pages.setdefault(b.get("phys"), []).append(b)
 
+    # ── 竖版分流（v1.33.0）────────────────────────────────────────────
+    # 竖版不做几何判注，只出原文 + 明确指引。宁可零标记，不可假标记：
+    # 把版权页/书名页/署名标成〖注〗比不标更有害——它会以「已识别」的姿态
+    # 流进 03，后续人工无从分辨哪些是机器猜的。
+    vertical, why = detect_vertical(blocks)
+    if vertical:
+        print(f"[pdf] ⚠ 判定为竖版排版（判据：{why}）。")
+        print("[pdf]  横版通栏/字号锚定判据在竖版上不成立，本脚本不做几何判注，按原文输出、不加标记。")
+        print("[pdf]  竖版注文请用 00g_mark_footnotes.py 出候选清单（comm/note/col 信号）人工复核（SKILL §3F）。")
+        out = []
+        for phys, pbs in pages.items():
+            if out:
+                out.append("")
+            out.append(f"<<<PAGE phys={phys}>>>")
+            for b in pbs:
+                t = str(b.get("text", "")).strip()
+                if t:
+                    out.append(t)
+        Path(text_out).write_text("\n".join(out), encoding="utf-8")
+        print(f"[pdf] 原文已输出（无标记）：{text_out}")
+        return 0
+
     # 全局回退页宽（某页全无有效 bbox 时用）
     global_w = 1.0
     for b in blocks:
@@ -336,61 +476,11 @@ def process_pdf_jsonl(jsonl_path, text_out):
             except (TypeError, ValueError):
                 pass
 
-    def _page_valid(pbs):
-        """页内有效行：[(block, bbox 或 None)]。"""
-        valid = []
-        for b in pbs:
-            if not str(b.get("text", "")).strip():
-                continue
-            bbox = b.get("bbox")
-            if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
-                try:
-                    valid.append((b, [float(v) for v in bbox[:4]]))
-                    continue
-                except (TypeError, ValueError):
-                    pass
-            valid.append((b, None))
-        return valid
-
-    # ── 全书正文锚（2026-10-16 实测改定）────────────────────────────────
-    # 单页锚定在注占多数的页原理性失效：正文段末短行被通栏过滤剔除后页内
-    # 正文簇可能只剩 1 行，且正文/注文字号分布连续（行高噪声 + 行内混排），
-    # 页内聚类锚会落到注文层（十一家注 phys=1 实测锚 29、零识别）。全书层
-    # 面正文行绝对数足够，双峰可分——故全书通栏行聚类一次定锚，各页共用
-    # （同书正文字号恒定；v1.31.0 的全书中位数方向正确，此处换聚类+合格簇）。
-    all_valid = [(b, bb) for pbs in pages.values() for b, bb in _page_valid(pbs)]
-    all_full = [(b, bb) for b, bb in all_valid if bb]
-
-    def _pct(vals, p):
-        """分位数（p∈[0,1]），空序列返回 None。"""
-        if not vals:
-            return None
-        sv = sorted(vals)
-        return sv[min(int(p * (len(sv) - 1) + 0.5), len(sv) - 1)]
-
-    # 版心四界：全书通栏行分位数估计（P2/P98 横界防单行异常；P5/P95 纵界）。
-    # 真侧批/页码在版心外；段末短行贴版心内缘不算页边；书眉/页脚带=版心 y 界外
-    # （2026-10-16 szyz 段末行误判、laozi 书眉 y1=173>8%页高 两例实测后改定）
-    if all_full:
-        body_x1 = _pct([bb[0] for _, bb in all_full], 0.02)
-        body_x2 = _pct([bb[2] for _, bb in all_full], 0.98)
-        body_y_top = _pct([bb[1] for _, bb in all_full], 0.05)
-        body_y_bot = _pct([bb[3] for _, bb in all_full], 0.95)
-    else:
-        body_x1 = body_x2 = body_y_top = body_y_bot = None
-    if all_full:
-        ref_w = max(bb[2] for _, bb in all_full)
-        full_pairs = [(float(b["size"]), len(str(b.get("text", "")).strip()))
-                      for b, bb in all_full
-                      if isinstance(b.get("size"), (int, float))
-                      and (bb[2] - bb[0]) >= ref_w * PDF_FULL_WIDTH_RATIO]
-        anchor = cluster_anchor(full_pairs) if full_pairs else None
-        if anchor is None:
-            pairs = [(float(b["size"]), len(str(b.get("text", "")).strip()))
-                     for b, _ in all_valid if isinstance(b.get("size"), (int, float))]
-            anchor = cluster_anchor(pairs)
-    else:
-        anchor = None
+    # 全书正文锚与版心四界（口径见 compute_frame，00g 共用同一函数）
+    frame = compute_frame(pages)
+    anchor = frame["anchor"]
+    body_x1, body_x2 = frame["body_x1"], frame["body_x2"]
+    body_y_top, body_y_bot = frame["body_y_top"], frame["body_y_bot"]
     if anchor is None:
         print("[pdf] ⚠ 全书无有效字号，未做识别")
     else:
@@ -407,7 +497,7 @@ def process_pdf_jsonl(jsonl_path, text_out):
         current_phys = phys
 
         # 本页页宽/页高（按页计算，修 v1.31.0 全局页宽）
-        valid = _page_valid(pbs)
+        valid = page_valid(pbs)
         page_w = max((bb[2] for _, bb in valid if bb), default=global_w)
         page_h = max((bb[3] for _, bb in valid if bb), default=1.0)
 
@@ -415,10 +505,18 @@ def process_pdf_jsonl(jsonl_path, text_out):
             text = str(b.get("text", "")).strip()
             if not text:
                 continue
-            kind = classify_nonbody(b.get("size"), b.get("color"), bb,
-                                    page_w, page_h, anchor,
-                                    body_x1=body_x1, body_x2=body_x2,
-                                    body_y_top=body_y_top, body_y_bot=body_y_bot)
+            # comm（三家注「索隱曰／正義曰／集解」等标志词）是上游给出的语义判定，
+            # 精度高于任何几何规则，命中即认注文。
+            # note **不采**：实测其语义是「小字/孤立块」而非「注文」——春秋左传注里
+            # note=True 抓的是「楊伯峻編著」「（修訂本）」，史记抓的是 CIP 版权页。
+            # 拿它判注等于把书名页标成〖注〗。竖版另走上面的分流。
+            if b.get("comm") is True:
+                kind = "zhu"
+            else:
+                kind = classify_nonbody(b.get("size"), b.get("color"), bb,
+                                        page_w, page_h, anchor,
+                                        body_x1=body_x1, body_x2=body_x2,
+                                        body_y_top=body_y_top, body_y_bot=body_y_bot)
             if kind == "pi":
                 output_lines.append(f"〖批〗{text}〖/批〗")
                 pi_count += 1
@@ -454,7 +552,7 @@ def main():
   python preprocess_nonbody.py --format-jsonl fulltext_raw.jsonl --text-out fulltext_annotated.txt
         """)
     ap.add_argument("--epub-dir", help="EPUB 解包目录（含 HTML+CSS）")
-    ap.add_argument("--format-jsonl", help="PDF 带格式 JSONL（01a_raw.py --with-format 产出，或 00_ingest_bookocr.py --format-jsonl 转出的 fulltext_raw.jsonl）")
+    ap.add_argument("--format-jsonl", help="PDF 带格式 JSONL（01a_raw.py --with-format 产出，或 00_ingest_bookocr.py 默认接入 blocks.jsonl 转出的 fulltext_raw.jsonl）")
     ap.add_argument("--out-dir", help="EPUB 模式：修改后 HTML 输出目录")
     ap.add_argument("--text-out", help="输出带标记的纯文本文件")
     ap.add_argument("--annotation-classes", default=None,

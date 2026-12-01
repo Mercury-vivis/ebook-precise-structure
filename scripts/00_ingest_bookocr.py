@@ -17,11 +17,14 @@
 #   book_map_log.md      印页推导过程与异常标注（供人工抽检）
 #   imgs/                ← 源目录 imgs/ 同步过来（book_ocr 裁图，供 Tier1 复用、跳过 07_）
 #
-# v1.31.0 新增可选格式接入（非正文识别）：
-#   book_ocr.py 若额外产出了 <stem>_blocks.jsonl（v1.32.0 起为行级粒度：每条 OCR 行
-#   一条记录，含 text/bbox/size/color/score；块级旧格式兼容），
-#   本脚本可选消费它：加 --format-jsonl 产出 fulltext_raw.jsonl，供 preprocess_nonbody.py
-#   --format-jsonl 识别批注（侧批/眉批/夹批）。无此文件/不加参数时，行为与旧版完全一致。
+# v1.31.0 格式接入（非正文识别），v1.33.0 起默认开启：
+#   book_ocr.py 产出的 <stem>_blocks.jsonl（行级：每条 OCR 行一条记录，含
+#   text/bbox/size/color/score；竖版另有 note/comm/col），本脚本默认消费它产出
+#   fulltext_raw.jsonl，供 preprocess_nonbody.py 与 00g_mark_footnotes.py 识别
+#   批注/注文。有 blocks 即接、无则一行提示跳过（不影响三件套流程）；
+#   要显式关闭用 --no-format-jsonl（旧行为）。
+#   字段语义：note=上游判定的小字注；comm=三家注等标志词命中（竖版）；
+#   col=竖版列序号；三者原样透传，下游据此判注，不再只靠几何重猜。
 #   格式规范见技能库工作区 `_meta/路径三坐标保留改造要求.md`（Mercury 机 book_ocr.py 侧产出端；
 #   该文档在工作区层、不随技能发布，技能侧只按上述字段消费，不依赖该文档存在）。
 #
@@ -285,14 +288,19 @@ def audit_table_images(struct_text, imgs_dir):
 
 
 def ingest_blocks_jsonl(blocks_jsonl, work_dir):
-    """可选：消费 book_ocr 产出的 <stem>_blocks.jsonl，产出 fulltext_raw.jsonl。
+    """消费 book_ocr 产出的 <stem>_blocks.jsonl，产出 fulltext_raw.jsonl（默认启用）。
 
-    book_ocr.py（Mercury 机）预产出三件套时，若额外输出了带坐标/字号/颜色的
-    <stem>_blocks.jsonl（每行一个 JSON 对象，含 phys/text/bbox/size/color），
+    book_ocr.py（Mercury 机）预产出三件套时默认带出 <stem>_blocks.jsonl（每行一个
+    JSON 对象，含 phys/text/bbox/size/color/score；竖版另有 note/comm/col），
     本函数把它转写成 fulltext_raw.jsonl（同构于 01a_raw.py --with-format 的输出），
-    供 preprocess_nonbody.py --format-jsonl 识别批注。
+    供 preprocess_nonbody.py 与 00g_mark_footnotes.py 识别批注/注文。
 
-    仅当文件存在且 --format-jsonl 显式传入时启用；否则零影响。
+    坐标以外的判定字段必须原样透传：note/comm 是上游按版式算出的判注结论，
+    col 是竖版列序号。此前只透传 5 个几何字段，下游拿不到上游结论，只能自己
+    用横版几何规则重猜——竖版（一列宽约一个字）实测零识别。透传后由下游
+    按「comm > note > 几何自算」取用，见 SKILL §3F。
+
+    文件不存在时打印一行提示后返回 0，不阻断三件套流程。
     """
     if not os.path.isfile(blocks_jsonl):
         print(f"[!] 未找到 {os.path.basename(blocks_jsonl)}，跳过格式接入（非正文识别不可用，可后补重跑）")
@@ -311,14 +319,21 @@ def ingest_blocks_jsonl(blocks_jsonl, work_dir):
             text = (obj.get("text") or "").strip()
             if not text:
                 continue
-            out_lines.append({
+            rec = {
                 "phys": phys,
                 "text": text,
                 "bbox": obj.get("bbox"),      # [x_min,y_min,x_max,y_max] 或 null
                 "size": obj.get("size"),      # 字号（约 px）或 null
                 "color": obj.get("color"),    # 颜色（非黑则视为有色）或 null
                 "score": obj.get("score"),    # 置信度或 null
-            })
+            }
+            # 上游判定字段只在确有该键时透传：缺键与 note=false 语义不同（前者
+            # 「上游没给结论」，后者「上游判为正文」），补 None 会把两者混成一件，
+            # 下游就无从判断该不该退回几何自算。
+            for k in ("note", "comm", "col"):
+                if k in obj:
+                    rec[k] = obj[k]
+            out_lines.append(rec)
     if not out_lines:
         print("[!] blocks.jsonl 无有效文本块，跳过格式接入")
         return 0
@@ -337,8 +352,9 @@ def main():
     ap.add_argument("--name", default="", help="书名 stem；缺省取目录下首个 .md 去 _raw/_版式区块 后缀")
     ap.add_argument("--offset", type=int, default=None, help="【可选覆盖】印页偏移（book = phys - offset）；不填则自动推导")
     ap.add_argument("--pagemap", default="", help='【可选覆盖】分段映射 JSON，如 \'{"6":5,"31":30}\'；不填则自动推导')
-    ap.add_argument("--format-jsonl", action="store_true",
-                    help="【可选·v1.31.0】消费 book_ocr 的 <stem>_blocks.jsonl，产出 fulltext_raw.jsonl（供非正文识别）")
+    ap.add_argument("--format-jsonl", action=argparse.BooleanOptionalAction, default=True,
+                    help="消费 book_ocr 的 <stem>_blocks.jsonl，产出 fulltext_raw.jsonl（供非正文识别）；"
+                         "默认开启（v1.33.0），要旧行为用 --no-format-jsonl")
     args = ap.parse_args()
 
     d = args.bookocr_dir

@@ -52,8 +52,8 @@ ensure_interpreter()
 
 from _common import (  # noqa: E402
     read_text_cn, read_json_cn, expand_patch_data, compile_linebreak,
-    iter_spans, find_span, _page_blocks, PUNCT_SET, check_systematic_overshoot,
-    DESC_RE,
+    iter_spans, find_span, find_span_dual, build_body0, _page_blocks,
+    PUNCT_SET, check_systematic_overshoot, DESC_RE,
 )
 
 # 补丁字段契约（v1.34.x 立，取全库实测键频次）：未知键会被 apply_corrections 静默忽略，
@@ -207,37 +207,18 @@ def check_schema(active, total_phys):
 
 
 # ============================ ② 可落地性 ============================
-
-def build_body0(struct, active):
-    """struct 施加全部 active systematic 通改 → body0（逐页补丁 old 的判定基准）。
-
-    与 apply_corrections 同口径：裸 sub，不做 yield 让位（那是施加侧行为，影响产出，
-    不影响「这条 old 在通改后正文里找不找得到」这个判断）。
-    同 old 多 new 的冲突项不参与构造（取不到唯一形态，交给冲突项单独报）。
-    """
-    sys_map = defaultdict(set)
-    for e in active:
-        if e["systematic"] and e["old"] and not e["merge"]:
-            sys_map[(e["old"], e["regex"])].add(e["new"])
-    body = struct
-    for (old, is_rx), news in sys_map.items():
-        if len(news) != 1:
-            continue
-        new = next(iter(news))
-        try:
-            rx = re.compile(old) if is_rx else compile_linebreak(old)
-            body = rx.sub((lambda m, n=new: m.expand(n)) if is_rx else new, body)
-        except re.error:
-            continue
-    return body
+# build_body0 由 _common 提供（check_ledger / check_book / 05b 三处共用单一实现）
 
 
 def check_grounding(active, body0, struct, blocks, total_phys):
-    """可落地性：per-phys old 须在 body0 命中。
+    """可落地性：per-phys old 须在 body0 或 raw 命中（施加器兼容两种形态）。
 
+    判定走 _common.find_span_dual 的「body0 优先、raw 兜底」：§3.4 要求 old 写
+    body0 形态，但施加器对按原文形态写的长锚会让位留存后施加；只认 body0 会
+    把这类合法补丁误报成 0 命中。多命中计数按实际命中的那一侧算。
     返回 (errors, redundant, multi)：
-      errors     — 0 命中且 new 也不在（old 写错 / phys 记错 / 该处本不需补丁）
-      redundant  — 0 命中但 new 已在（已被 systematic 代劳，建议 status:deleted）
+      errors     — 两种基准都 0 命中且 new 也不在（old 写错 / phys 记错 / 本不需补丁）
+      redundant  — 两种基准都 0 命中但 new 已在（已被 systematic 代劳，建议 status:deleted）
       multi      — 命中 >1 处（old 太短，偏页风险）
     """
     errors, redundant, multi = [], [], []
@@ -247,8 +228,8 @@ def check_grounding(active, body0, struct, blocks, total_phys):
         old, new = e["old"], e["new"]
         if not old:
             continue
-        spans = iter_spans(body0, old)
-        if not spans:
+        kind, _ = find_span_dual(struct, body0, old)
+        if not kind:
             if new and find_span(body0, new):
                 redundant.append(e)
             else:
@@ -264,8 +245,10 @@ def check_grounding(active, body0, struct, blocks, total_phys):
                 except (TypeError, ValueError):
                     pass
                 errors.append((e, hint))
-        elif len(spans) > 1:
-            multi.append((e, len(spans)))
+        else:
+            spans = iter_spans(body0 if kind == "body0" else struct, old)
+            if len(spans) > 1:
+                multi.append((e, len(spans)))
     return errors, redundant, multi
 
 

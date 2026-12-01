@@ -47,7 +47,13 @@ from _common import (build_audit_report,             # 设闸审计报告统一�
                      sha256_file,                    # 交付指纹（04 末尾记 00/01/02/03 摘要，2026-10-17）
                      build_retrieval_terms, collect_systematic_olds,  # P1 改造8/改造7：检索词构造 / 台账 systematic old 集合
                      emit_apply_report, _FORM_NEAR_SET, is_narrative,
+                     chapter_type, chapter_type_overrides,   # Q10：章级类型覆写（书级类型管不了跨类型的章）
+                     page_blocks_by_book,             # Q6：按「印页」切块（笔记锚是原书页，不是 phys）
+                     load_proper_names_lib, cn_num,           # Q8：人物索引的专名来源（与 brief 同一加载入口）
+                     inventory_section,               # Q14：图表与征引文献清单 → 00 第七节（work/inventory.json）
                      preprocess_audit_summary)  # v2.1.0：预处理四件套自动汇总进00（2026-10-20）
+from _argue import (extract_claims, build_argument_sections, build_name_index,
+                    no_evidence_report_md, build_skeleton_section)
 
 # ---------- 工具 ----------
 # clean_note 已抽到 _common.py（B2，2026-09-05）：此前本文件与 assemble_epub.py 各存一份
@@ -516,7 +522,10 @@ def main():
     # 「（1939）」会被当成页码。集合取自 03 的 book= 值（前辅文 book 为负值，不进集合）。
     _valid_pages = {int(m) for m in re.findall(r"<<<PAGE phys=\d+ book=(\d+)>>>", fulltext_clean_stripped)}
     _anchor_style = {}   # 非规范页码写法计数（multi/numeric/phys），进审计报告
-    chapters_ev = extract_events([(f, _synced_by_file.get(f) or clean_note(open(f, encoding="utf-8").read(), f)) for f in notes],
+    # 笔记文本只解一次，01/02 共用同一份同步后文本（既有 P0 教训：01 已改正、02 仍留错形）
+    _note_pairs = [(f, _synced_by_file.get(f) or clean_note(open(f, encoding="utf-8").read(), f))
+                   for f in notes]
+    chapters_ev = extract_events(_note_pairs,
                                  valid_pages=_valid_pages, stats=_anchor_style)
     if not chapters_ev:
         print("❌ 装配前硬校验失败：notes 编译后未解析出任何章节（笔记格式不符 §4 模板），01 将空白，须修正笔记。")
@@ -703,9 +712,20 @@ def main():
     # 🟡16（2026-09-08 剩余批）：phys_start/phys_end 旧用硬索引 c['phys_start']（meta 缺字段即
     # KeyError 崩），而 book_start/book_end 用 .get()——两处行为不一致；统一改 .get 缺失显 "？"。
     # 🟡15：章名含 `|` 会截断表格，转义。
+    # Q10 章级类型覆写：只在确实有覆写时才加一列，不给正常书平添空列。
+    # 注意 overview_rows 同时供 00 的「目录↔原书页对照」用——那张表的语义是目录对照，
+    # 不该多一列类型；故 02 的章节一览另用 _ov_rows，不动 overview_rows。
+    _ov_map = {no: t for no, _nm, t in chapter_type_overrides(ch, meta.get('type', ''))}
     overview_rows = "\n".join(
         f"| {c['no']:>2} | {_esc_cell(c['name'])} | phys {c.get('phys_start', '？')}–{c.get('phys_end', '？')} | 原书页 {c.get('book_start', '？')}–{c.get('book_end', '？')} |"
         for c in ch)
+    if _ov_map:
+        _ov_rows = "\n".join(
+            f"| {c['no']:>2} | {_esc_cell(c['name'])} | phys {c.get('phys_start', '？')}–{c.get('phys_end', '？')} | 原书页 {c.get('book_start', '？')}–{c.get('book_end', '？')} | {_ov_map.get(c['no'], '同书级')} |"
+            for c in ch)
+        _ov_head = "| 章 | 章名 | 物理页 | 原书页 | 本章类型 |\n|---|---|---|---|---|"
+    else:
+        _ov_rows, _ov_head = overview_rows, "| 章 | 章名 | 物理页 | 原书页 |\n|---|---|---|---|"
     # 02 类型自适应（与 assemble_epub.py 对齐）：叙事型→要点+名句，非叙事型→概念+名句；
     # ⑪ 大事记/编年史型 →「大事年表+关键人物+关键文献」三轨（2026-10-19，
     # SKILL:539 / book-type:119 承诺落地，此前 is_narrative 无⑪、三轨零实现）。
@@ -723,6 +743,17 @@ def main():
         card_kind = "大事年表+关键人物+关键文献"
     else:
         card_kind = "要点+名句" if show_point else "概念+名句"
+    if _ov_map:
+        card_kind += (f"（{len(_ov_map)} 章按自身类型另出卡："
+                      + "、".join(f"第{no}章{t[:1]}" for no, t in list(_ov_map.items())[:6])
+                      + ("…" if len(_ov_map) > 6 else "") + "）")
+    # Q10：章级 ⑪ 覆写——书级不是编年体、但某章是纯条目编年，该章仍应走三轨。
+    # 不改全局 is_chronicle（那会把非编年章也塞进年表），只按章判。
+    _no2name_meta = {c['no']: c['name'] for c in ch}
+
+    def _ch_chronicle_pdf(c):
+        t = chapter_type(c, btype)
+        return t.startswith('⑪') if t else is_chronicle
     sec3_title = "关键要点速查" if show_point else "核心概念与原句速查"
     # ⑪ 三轨分桶：小节名含「人物」→人物索引；含「文献/条约」→文献索引；
     # 其余捕获小节（含「大事编年」）→年表桶（防丢内容）。
@@ -736,13 +767,49 @@ def main():
     sec3 = []
     total_ev = 0
     buckets = {"chrono": [], "fig": [], "doc": []}
+
+    # ---- Q6/Q8 论点层：02 与 01 分家的地方 ----
+    # 为什么必须在 assemble 做、不能只靠模板：01 按章编译 notes，02 原先也读 notes，
+    # 两者同源同料 → 02 必然是 01 的同构子集（实测《三国军事地理》02 436 行无一句跨章论述）。
+    # 模板只能要求 LLM「多写一段」，保证不了跨章一致；这里做的是编译后的再计算：
+    #   ① 跨章主题线索（按共享关键词分组，每组可解释）；
+    #   ② 回 03 干净正文为每条主张定位支撑原句（01 只记论点与锚，不记「该页哪句话是证据」）。
+    _claims = []
+    for _i, (_f, _t) in enumerate(_note_pairs, 1):
+        _m = re.match(r"^(\d+)", os.path.basename(_f))
+        _dno = int(_m.group(1)) if _m else _i
+        _claims += extract_claims(_t, _dno, os.path.splitext(os.path.basename(_f))[0])
+    _blocks_book = page_blocks_by_book(fulltext_clean_stripped)
+    _cross_txt, _idx_txt, _astats = build_argument_sections(_claims, _blocks_book)
+    if _astats.get("no_ev_items"):
+        safe_write(os.path.join(B, "claim_no_evidence.md"),
+                   no_evidence_report_md(_astats, meta.get("book", "")))
+    _person_txt, _pstats = "", {"persons": 0, "hit": 0}
+    try:
+        _person_txt, _pstats = build_name_index(
+            _blocks_book, load_proper_names_lib().get("names", []), meta.get("proper_names") or [])
+    except Exception as _e:
+        print(f"⚠️ 专名索引跳过（专名库读取失败：{_e}）")
+    # Q9-甲：全书论证骨架，放第 2 节——看完有哪些章，紧接着该知道全书在论证什么。
+    # 自动层给底数与覆盖筛子；骨架本体由人写（work/argument_skeleton.md），未填则如实标「未填」。
+    _skp = os.path.join(B, "argument_skeleton.md")
+    _skel_txt, _skel_stats, _skel_tpl = build_skeleton_section(
+        _claims, ch, read_text_cn(_skp) if os.path.isfile(_skp) else "",
+        meta.get("book", ""), heading="##", sec_no="二")
+    if _skel_tpl:
+        safe_write(_skp, _skel_tpl)
+        print(f"骨架模板已生成：{_skp}（按章列出既抽主张，供人填写）")
+    _skel_block = (_skel_txt + "\n\n") if _skel_txt else ""
+    _read_no = "三" if _skel_txt else "二"
+    _nsec = 4 if _skel_txt else 3   # 节号基准：后续各节按「已输出几节」递增，避免硬编码与新节冲突
+
     for c in chapters_ev:
         if not c["events"]:
             continue
         by_sec = {}
         for entry, page, sec in c["events"]:
             by_sec.setdefault(sec, []).append((entry, page))
-        if is_chronicle:
+        if _ch_chronicle_pdf(c):
             for sec, items in by_sec.items():
                 buckets[_sec_bucket(sec)].append((c, sec, items))
             continue
@@ -756,7 +823,33 @@ def main():
             sec3.append("")
             total_ev += len(items)
     sec3_txt = "\n".join(sec3)
-    if is_chronicle:
+
+    # ---- 论点层两节（排在速查之前：先理解后检索；有主张才出节，不硬造空表）----
+    _argue_block = ""
+    if _cross_txt:
+        _argue_block += (
+            f"## {cn_num(_nsec)}、贯穿全书的主题线索（跨章·按共享关键词分组）\n"
+            f"> 本节回答 01 回答不了的问题：**同一个说法在书里跨了几章、各章怎么说、哪一页有原句**。\n"
+            f"> 01 按章叙述，天然给不出跨章视图；本节按字面共享的关键词分组，"
+            f"每组都写明分组依据，可逐组核对是否成立。\n"
+            f"> 这是**检索线索**，不是作者论证骨架——骨架须人读出来，本节只把它的入口摆出来。\n\n"
+            f"{_cross_txt}\n\n"
+        )
+        _nsec += 1
+    if _idx_txt:
+        _argue_block += (
+            f"## {cn_num(_nsec)}、论证索引（主张 → 支撑原文 → 页）\n"
+            f"> 写材料时的真实动作是「这段要论证 X，书里哪几页撑得住」。本节按章列出作者主张，"
+            f"每条附该页支撑原句（字面重合定位，命中词数标出）与反例/限定提示。\n"
+            f"> 「证据」列只有两态：定位到原句（附共现词数）／未定位到。"
+            f"未定位的条目已汇总并另存 `work/claim_no_evidence.md`——那是要人逐条核的清单。\n\n"
+            f"{_idx_txt}\n\n"
+        )
+        _nsec += 1
+
+    _any_chronicle = (is_chronicle or bool(buckets["chrono"]) or bool(buckets["fig"])
+                      or bool(buckets["doc"]))
+    if _any_chronicle:
         # 三轨各节：按章（年/时段）分组渲染条目表；空桶不出节
         _track_meta = (
             ("chrono", "大事年表（按年/时段·原书页定位）",
@@ -766,7 +859,7 @@ def main():
             ("doc", "关键文献/条约索引（名称→年份/核心内容）",
              "取自各章笔记「关键文献/条约」小节，名称→年份/核心内容，逐条带（原书页）锚点。"),
         )
-        nsec = 3
+        nsec = _nsec
         sec3_block = ""
         for bk, title, hint in _track_meta:
             rows = buckets[bk]
@@ -781,37 +874,59 @@ def main():
                     body.append(f"| {_esc_cell(entry)} | {page or '—'} |")
                 body.append("")
                 total_ev += len(items)
-            sec3_block += (f"## {nsec}、{title}\n"
+            sec3_block += (f"## {cn_num(nsec)}、{title}\n"
                            f"> {hint}\n\n" + "\n".join(body) + "\n")
             nsec += 1
+        _nsec = nsec
     else:
         sec3_block = (
-            f"## 三、{sec3_title}（按章·原书页定位）\n"
+            f"## {cn_num(_nsec)}、{sec3_title}（按章·原书页定位）\n"
             f"> 取自各章笔记各小节条目（制度概说/沿革脉络/机构职官/论证要点/关键原句摘录等），逐条保留（原书页）锚点。\n"
             f"> 按章顺序编排；定位列：印页可考处显示原书印页，"
             f"前辅文（前言/序/目录，原书无印页）显示 `phys N`（物理页序，不是印页），古籍（不设印页）显示 `phys` 物理页，"
             f"均可在 `{PREFIX}03_带页码全文.md` 直达原文。\n\n"
             f"{sec3_txt}\n\n（共 {total_ev} 条；逐章完整梳理见 `{PREFIX}01_章节详解.md`。）\n"
         )
+        _nsec += 1
+
+    # ---- 人物索引（放最后的检索层）----
+    _person_block = ""
+    if _person_txt:
+        _person_block = (
+            f"\n## {cn_num(_nsec)}、专名索引（正名 → 异名 → 页）\n"
+            f"{_person_txt}\n\n"
+        )
+        _nsec += 1
+
     # v1.16.2（Fix 6）：读法建议按 meta.type 分流，不再硬编码"战争/技术变革"等军事用语。
     # ④ 制度/沿革型书给制度史专属读法；其余书给通用读法。
     is_inst = ("制度" in type_label or "沿革" in type_label or "④" in (btype or ""))
     reading_hint = ("先抓每章制度源流与职官设置主线（沿革脉络 / 机构职官 / 核心概念）"
                     if is_inst else
                     "先抓每章主线与「核心概念 / 论证要点」")
+    _ov_note = ("\n> 末列类型与书级不同者：该章 01 的卡片字段按**本章类型**取，"
+                "不从书级模板。\n\n" if _ov_map else "\n")
     hdr02 = (
         f"# 《{meta['book']}》脉络与速查卡（{type_label}）\n\n"
         f"> 本卡为「读法 + 索引」辅助。{meta.get('pagemap_desc','')}\n"
-        f"> 速查卡形态（类型自适应）：{card_kind}。\n\n"
-        f"## 一、全书章节一览（{len(ch)} 章）\n| 章 | 章名/主题 | 物理页 | 原书页 |\n|---|---|---|---|\n{overview_rows}\n\n"
-        f"## 二、读法建议\n"
+        f"> 速查卡形态（类型自适应）：{card_kind}。\n"
+        f"> **与 01 的分工**：01 按章叙述「每章讲了什么」；本卡不重述章节内容，只回答四件事——"
+        f"哪几章（一览）、怎么读（读法）、作者的哪些说法跨章成立（主题线索）、"
+        f"某个说法在书里哪一页有原句撑着（论证索引）。\n\n"
+        f"## 一、全书章节一览（{len(ch)} 章）\n{_ov_head}\n{_ov_rows}\n{_ov_note}"
+        f"{_skel_block}"
+        f"## {_read_no}、读法建议\n"
         f"1. {reading_hint}（见 `{PREFIX}01_章节详解.md`）；\n"
         f"2. 用（原书页 M）在 `{PREFIX}03_带页码全文.md` grep `<<<PAGE phys=<M偏移>>` 直达原文；\n"
         f"3. OCR 错讹已就地改正（03 为干净底本、正文不内嵌记号），逐条见 `{PREFIX}04_改错留痕.md` 台账。\n\n"
+        f"{_argue_block}"
         f"{sec3_block}"
+        f"{_person_block}"
     )
     safe_write(os.path.join(OUT, PREFIX + "02_脉络与速查卡.md"), hdr02)  # P0 #3
-    print(f"02 完成：抽取 {total_ev} 条（{len(chapters_ev)} 章分组，类型={type_label}，形态={card_kind}）")
+    print(f"02 完成：抽取 {total_ev} 条（{len(chapters_ev)} 章分组，类型={type_label}，形态={card_kind}）"
+          f"｜论点 {_astats.get('claims', 0)} 条，跨章线索 {_astats.get('clusters', 0)} 组，"
+          f"未定位证据 {_astats.get('no_evidence', 0)} 条，专名索引 {_pstats.get('hit', 0)} 条")
 
     # ---- 00 总览与目录对照 ----
     # C2 软告警（PDF 路径类比）：meta 章在笔记中无对应标题/事件 → 02 静默缺章，待复核（非硬失败）
@@ -893,6 +1008,10 @@ def main():
     print(f"精读覆盖率：{_audit_fields['reading_coverage']}")
     gate_report = build_audit_report("PDF·phys 体系", meta["book"], "pipeline_assemble.py", _audit_fields,
                                      heading=False, b2_warn=warn_block)
+    # Q14：图表与征引文献清单（现算，与本次 03 同步；json 落 work 供 10_inventory.py 补跑比对）
+    _inv_txt, _inv_warn = inventory_section(B, OUT, PREFIX, text=fulltext_clean_stripped)
+    if _inv_warn:
+        print("⚠️ 00 第七节（图表与征引文献清单）：未抽取或已过期，见该节提示；不阻断交付。")
     hdr00 = (
         f"# 《{meta['book']}》梳理总览与目录对照\n\n"
         f"> **书名**：《{meta['book']}》\n> **作者**：{meta.get('author','')}"
@@ -905,6 +1024,7 @@ def main():
         f"## 四、标注与 OCR 规则\n{meta.get('ocr_note','正文逐字；非平凡 OCR 错字以〔原书作「X」〕留痕。')}\n\n"
         f"## 五、预处理审计\n{preprocess_audit_summary(B)}\n"
         f"## 六、设闸审计报告\n{gate_report}\n"
+        f"{_inv_txt}\n"
         f"- 可引用原句/事件速查见 `{PREFIX}02_脉络与速查卡.md`；原文检索见 `{PREFIX}03_带页码全文.md`（权威纠错底本）。\n"
     )
     safe_write(os.path.join(OUT, PREFIX + "00_梳理总览与目录对照.md"), hdr00)  # P0 #3

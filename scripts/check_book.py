@@ -44,7 +44,7 @@ ensure_interpreter()
 from _common import (  # noqa: E402
     read_text_cn, read_json_cn, strip_correction_traces, compile_linebreak,
     strip_leaked_headers, _page_blocks, is_residual_full, is_residual_regex,
-    load_active_patches, iter_spans, find_span,
+    load_active_patches, iter_spans, find_span, find_span_dual, build_body0,
     preprocess_audit_summary,  # v2.1.0：预处理闭环检查复用汇总口径（2026-10-20）
     _body_of,  # v2.2.0：残留实例上下文从正文区取（与 is_residual_full 同域）
     read_delivery03, sha256_delivery03,  # 03 分册模式（2026-10-27）：全文读取与指纹单一口径
@@ -305,7 +305,7 @@ def _content_text(text):
     return "".join(keep).replace(" ", "").replace("\u3000", "")
 
 
-def _resolve_placements(records, struct_blocks):
+def _resolve_placements(records, raw_blocks, body0_blocks):
     """把每条逐页记录定位到它**实际生效**的页（复刻 apply_corrections 的定位语义）。
 
     apply_corrections 对逐页补丁有两条规则（_common.apply_corrections_core）：
@@ -315,16 +315,24 @@ def _resolve_placements(records, struct_blocks):
     反向比对若只按声明页摆补丁，就会把这类已生效改动报成「未登记」，
     同时漏掉真正该提示的「台账页号写错」。
 
-    返回 (placed, misplaced, unresolved, tolerant_only)：
+    **双基准定位**：施加器兼容两种 old 形态——§3.4 规定的 body0 形态，
+    以及按原文写、靠通改让位留存的长锚形态。故每页先查 body0 页块、不命中
+    再查 raw 页块（判据统一在 _common.find_span_dual）；两者皆无才是真
+    「账/底本不一致」。旧版只认 raw，会把 body0 形态的 old 成批误判成
+    ②附 + ③。tolerant_only 按**命中那一侧**的页块判，避免把 body0 形态
+    一律算成「只靠放宽匹配才命中」。
+
+    返回 (placed, misplaced, unresolved, tolerant_only, via_raw)：
       placed[phys] = [记录]       该页实际要施加的记录
       misplaced    = [(声明页, 实测页, 记录)]   页归属错位
-      unresolved   = [记录]       本页与全书均无命中（账/底本真不一致）
+      unresolved   = [记录]       两种基准都找不到（账/底本真不一致）
       tolerant_only= [记录]       精确与「仅容忍换行」都命不中的记录（只有放宽空白/全半角才命中）
+      via_raw      = [记录]       body0 不命中、靠 raw 让位形态命中的记录
     """
     from collections import defaultdict
     placed = defaultdict(list)
-    misplaced, unresolved, tolerant_only = [], [], []
-    order = sorted(struct_blocks)          # 文档顺序近似（phys 升序与 blocks 迭代同序）
+    misplaced, unresolved, tolerant_only, via_raw = [], [], [], []
+    order = sorted(body0_blocks)           # 文档顺序近似（phys 升序与 blocks 迭代同序）
     for r in records:
         if r.get("systematic"):
             continue
@@ -333,25 +341,33 @@ def _resolve_placements(records, struct_blocks):
             continue
         ph = r.get("phys")
         declared = int(ph) if str(ph).isdigit() else None
-        blk = struct_blocks.get(declared) if declared is not None else None
-        if blk is not None and find_span(blk, old):
+        kind, _ = find_span_dual(
+            raw_blocks.get(declared) if declared is not None else None,
+            body0_blocks.get(declared), old)
+        if kind:
             placed[declared].append(r)
-            if not _strict_hit(blk, old):
+            if kind == "raw":
+                via_raw.append(r)
+            hit_blk = raw_blocks[declared] if kind == "raw" else body0_blocks[declared]
+            if not _strict_hit(hit_blk, old):
                 tolerant_only.append(r)
             continue
         if len(old) >= 4:
             for p in order:
                 if p == declared:
                     continue
-                if find_span(struct_blocks[p], old):
+                kind, _ = find_span_dual(raw_blocks.get(p), body0_blocks.get(p), old)
+                if kind:
                     placed[p].append(r)
                     misplaced.append((declared, p, r))
+                    if kind == "raw":
+                        via_raw.append(r)
                     break
             else:
                 unresolved.append(r)
         else:
             unresolved.append(r)
-    return placed, misplaced, unresolved, tolerant_only
+    return placed, misplaced, unresolved, tolerant_only, via_raw
 
 
 def _strict_hit(body, old):
@@ -374,7 +390,7 @@ def _reverse_diff(clean03, struct, records):
     为什么按页块而不按全书：全书比对会把分页/断行差异全算成改动，噪声淹没信号；
     页块内结构同源，差异才是真差异。页块内再按字符流比，进一步消掉断行噪声。
 
-    返回 (unreg, misplaced, unresolved, tolerant_only, structural)：
+    返回 (unreg, misplaced, unresolved, tolerant_only, structural, via_raw)：
       unreg        [(phys, [差异描述])]  真未登记（账上找不到任何一条能解释它）
       misplaced    [(声明页, 实测页, 记录)]
       unresolved   [记录]
@@ -382,26 +398,30 @@ def _reverse_diff(clean03, struct, records):
       structural   [(phys, [差异描述])]  ④ 结构标注（v2.3.0）：整页差异**全部**是行首 Markdown
                    标题标记（`#{1,6}`）——即 03 有标题、struct 侧没有。这不是内容改动，
                    是「标题只落在 03、没落 struct」；单列不计入未登记（口径见 SKILL §6.1.2）。
+      via_raw      [记录]  body0 不命中、靠 raw 让位形态命中的记录（单列供审计）
     """
     import difflib
     # 预测基线先剥页眉（assemble 在 apply 之后同做一次），否则每条页眉都算成未登记差异
     struct_stripped, _ = strip_leaked_headers(struct)
-    struct_blocks = _page_blocks(struct_stripped)
-    clean_blocks = _page_blocks(clean03)
     sys_recs = [r for r in records if r.get("systematic")]
-    placed, misplaced, unresolved, tolerant_only = _resolve_placements(records, struct_blocks)
+    raw_blocks = _page_blocks(struct_stripped)
+    # body0 页块与 raw 页块同源（同一份剥页眉文本、同一批 systematic），供双基准定位
+    body0_blocks = _page_blocks(build_body0(struct_stripped, sys_recs))
+    clean_blocks = _page_blocks(clean03)
+    placed, misplaced, unresolved, tolerant_only, via_raw = _resolve_placements(
+        records, raw_blocks, body0_blocks)
 
     # 通改让位（apply_corrections 的 page_claims 机制）：通改在逐页补丁的声明区间让位，
     # 于是「按通改前形态书写」的逐页 old 得以原样命中。静态复现不模拟让位，
     # 这类记录会在该页留一条差异残影——识别出来只为给差异行加一句人话注脚，不改变计数。
     deferred = {}
-    for phys, blk in struct_blocks.items():
+    for phys, blk in raw_blocks.items():
         for r in placed.get(phys, []):
             if not find_span(_apply_records(blk, sys_recs), r["old"]):
                 deferred.setdefault(phys, []).append(r)
 
     out, structural = [], []
-    for phys, blk in sorted(struct_blocks.items()):
+    for phys, blk in sorted(raw_blocks.items()):
         if phys not in clean_blocks:
             continue
         predicted = _apply_records(blk, sys_recs + placed.get(phys, []))
@@ -441,7 +461,7 @@ def _reverse_diff(clean03, struct, records):
             out.append((phys, descs + hdescs))
         elif hdescs:
             structural.append((phys, hdescs))
-    return out, misplaced, unresolved, tolerant_only, structural
+    return out, misplaced, unresolved, tolerant_only, structural, via_raw
 
 
 def gate_b(clean03, struct, work, out_dir, prefix):
@@ -507,9 +527,10 @@ def gate_b(clean03, struct, work, out_dir, prefix):
         residual.append(f"phys={phys} 「{old}」→「{new}」（来源 {r.get('source','')}，{where}）{tail}")
 
     if struct:
-        unreg, misplaced, unresolved, tolerant_only, structural = _reverse_diff(clean03, struct, records)
+        unreg, misplaced, unresolved, tolerant_only, structural, via_raw = _reverse_diff(
+            clean03, struct, records)
     else:
-        unreg, misplaced, unresolved, tolerant_only, structural = [], [], [], [], []
+        unreg, misplaced, unresolved, tolerant_only, structural, via_raw = [], [], [], [], [], []
     return {
         "residual": residual,
         "unreg": unreg,
@@ -517,6 +538,7 @@ def gate_b(clean03, struct, work, out_dir, prefix):
         "misplaced": misplaced,
         "unresolved": unresolved,
         "tolerant_only": tolerant_only,
+        "via_raw": via_raw,
         "n_records": len(records),
     }
 
@@ -569,6 +591,108 @@ def check_file_hygiene(path, exempt_placeholder_section=False):
     except Exception:
         pass
     return issues
+
+
+def anchor_coverage(out_dir, prefix):
+    """统计「笔记条目锚点覆盖率」与「02 定位缺失率」——回答「跳得回原文吗」。
+
+    为什么要单独测这一项（实测教训）：全库 382 本交付件里 02 有 18,043 行定位是「—」（10.7%）。
+    这些条目在 02 里看得见、跳不回原文，直接违反 §0「引得住」；而当时没有任何一项检查
+    在度量它——锚点核验只覆盖「关键原句摘录」（C 口径），核心概念/要点等小节无锚不报警。
+
+    口径：
+      · 01 锚覆盖：逐个小节下的 `- ` / `> ` 条目行，行内含 `（原书页…）`/`（SEC idx=…）`/
+        `（phys …）` 即算有锚。头部「## 目录」段与表格行不计（目录本身无锚，属正常）。
+      · 02 定位缺失：按表头定位列（含「定位」的列，或「页」列），值 ∈ {—, -, 空} 即缺失。
+        只统计带「定位」/「页」表头的表——专名索引的「出现页」不是逐条定位，不混进来。
+
+    返回 dict：01 与 02 各自的 total/empty/rate，以及无锚条目样例（各取前 5 条）。
+    """
+    res = {"p01": {"total": 0, "empty": 0, "rate": 0.0, "samples": []},
+           "p02": {"total": 0, "empty": 0, "rate": 0.0, "samples": []}}
+    p01 = os.path.join(out_dir, prefix + DELIVERY_SUFFIX["01"])
+    p02 = os.path.join(out_dir, prefix + DELIVERY_SUFFIX["02"])
+
+    _ANCHOR = re.compile(r"(?:原书页[码]?\s*\d|SEC\s*idx\s*=\s*\d|phys\s*\d)")
+    # 说明性小节不计（这些不是「书里的条目」，是格式说明/待核记录/台账，本就不带页锚）
+    _EXCLUDE_SECS = ("通改清单", "存疑", "说明", "读法", "底本", "自检", "目录", "索引",
+                     "附录", "出处", "注", "凡例", "提示", "体例")
+    if os.path.isfile(p01):
+        txt = read_text_cn(p01)
+        cur_sec, in_toc = "", False
+        for line in txt.splitlines():
+            s = line.strip()
+            if s.startswith("## 目录"):
+                in_toc = True
+                continue
+            if re.match(r"^##\s+\d+\.", s) or re.match(r"^###\s", s):
+                in_toc = False
+            if re.match(r"^\*\*[^*]+\*\*\s*[:：]?\s*$", s):
+                cur_sec = s.strip("*：: ").strip()
+                continue
+            if in_toc or not cur_sec:
+                continue
+            if any(k in cur_sec for k in _EXCLUDE_SECS):
+                continue
+            if not (re.match(r"^[-*]\s+", s) or re.match(r"^>\s*", s)):
+                continue
+            body = re.sub(r"^[-*]\s+|^>\s*", "", s)
+            if len(body) < 6:
+                continue
+            res["p01"]["total"] += 1
+            if not _ANCHOR.search(body):
+                res["p01"]["empty"] += 1
+                if len(res["p01"]["samples"]) < 5:
+                    res["p01"]["samples"].append(f"{cur_sec}｜{body[:50]}")
+
+    if os.path.isfile(p02):
+        header = None
+        for line in read_text_cn(p02).splitlines():
+            s = line.strip()
+            if not s.startswith("|"):
+                header = None if not s else header
+                continue
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                continue  # 分隔行
+            if header is None:
+                header = cells
+                continue
+            # 定位列：优先「定位」，其次「页」（不含「出现页」——专名索引不是逐条定位）
+            idx = None
+            for i, h in enumerate(header):
+                if h == "定位" or h == "页":
+                    idx = i
+                    break
+            if idx is None or idx >= len(cells):
+                continue
+            res["p02"]["total"] += 1
+            if cells[idx] in ("—", "-", "", "？"):
+                res["p02"]["empty"] += 1
+                if len(res["p02"]["samples"]) < 5:
+                    res["p02"]["samples"].append(cells[0][:50])
+
+    for k in ("p01", "p02"):
+        d = res[k]
+        d["rate"] = (d["empty"] / d["total"] * 100) if d["total"] else 0.0
+    return res
+
+
+def anchor_coverage_verdict(rate, total):
+    """分档：0 达标 / ≤5% 提示 / >5% 须处置。**不设阻断**。
+
+    为什么不阻断（与 §6.1「只有两道闸」一致）：存量 382 本里 10 月那批 18.5% 缺失，
+    若设阻断，整批历史成果一次全部变红，「红=没有信号」正是本技能反复警告的失效模式。
+    故这一项走「报告 + 00 披露 + 分档措辞」：>5% 时措辞升级为「须处置」并点名样例页，
+    人一看就知道该重跑 assemble 还是该补笔记。
+    """
+    if not total:
+        return "— 无条目可统计"
+    if rate == 0:
+        return "✅ 全部条目带锚"
+    if rate <= 5:
+        return f"⚠️ 缺失 {rate:.1f}%（提示级：多为容错写法未归一，重跑 assemble 可回收一部分）"
+    return f"🔴 缺失 {rate:.1f}%（须处置：清单见下，逐条补锚或重跑 assemble）"
 
 
 def check_delivery(out_dir, prefix):
@@ -861,6 +985,7 @@ def main():
     gb = gate_b(clean03, struct, B, OUT, prefix)
     b_residual, b_unreg = gb["residual"], gb["unreg"]
     b_misplaced, b_unresolved, b_tolerant = gb["misplaced"], gb["unresolved"], gb["tolerant_only"]
+    b_via_raw = gb.get("via_raw", [])
     b_structural = gb.get("structural", [])
     n_records = gb["n_records"]
     print(f"\n【闸B 书账互释】记录 {n_records} 条（台账 active + 04 §四 人工修订）")
@@ -897,6 +1022,13 @@ def main():
             print(f"       phys={r.get('phys','')} 「{r['old'][:28]}」（{r.get('source','')}）")
         if len(b_unresolved) > 10:
             print(f"       …（共 {len(b_unresolved)} 条）")
+    if b_via_raw:
+        print(f"  · 附 raw 让位命中 {len(b_via_raw)} 条 —— body0 未命中、按通改前形态命中"
+              f"（施加器让位兼容，不是账/底本不一致）")
+        for r in b_via_raw[:10]:
+            print(f"       phys={r.get('phys','')} 「{r['old'][:28]}」（{r.get('source','')}）")
+        if len(b_via_raw) > 10:
+            print(f"       …（共 {len(b_via_raw)} 条）")
     if b_unreg:
         n_lines = sum(len(d) for _, d in b_unreg)
         print(f"  · ③ 真未登记 {len(b_unreg)} 页 / {n_lines} 行 ——"
@@ -1006,10 +1138,30 @@ def main():
         print("\n【脚注号形态】（v2.8.0 · 报告项，不阻断）")
         for line in shape_lines:
             print(line)
+
+        # ---- 锚点覆盖（Q3 · 报告项，不阻断）----
+        # 回答「每条笔记/速查条目跳得回原文吗」。全库实测曾 10.7% 的 02 行定位为「—」，
+        # 而当时无任何一项在度量——这项就是为了让这个数字每次跑到台面上。
+        cov = anchor_coverage(OUT, prefix)
+        cov_lines = []
+        for _k, _label in (("p01", "01 章节详解"), ("p02", "02 脉络与速查卡")):
+            _d = cov[_k]
+            cov_lines.append(f"  · {_label}：{_d['total']} 条，无锚/无定位 {_d['empty']} —— "
+                             + anchor_coverage_verdict(_d["rate"], _d["total"]))
+            for _s in _d["samples"]:
+                cov_lines.append(f"      {_s}")
+        if cov["p02"]["empty"] and cov["p01"]["empty"] == 0:
+            cov_lines.append("  · 归因提示：01 全有锚而 02 有缺失，多为解析器未识别笔记的写法"
+                             "（如行尾纯数字、多值枚举）——重跑 assemble 常可回收；"
+                             "若仍缺，按清单改笔记锚点写法（§4 笔记模板）。")
+        print("\n【锚点覆盖】（Q3 · 报告项，不阻断）")
+        for line in cov_lines:
+            print(line)
     else:
         pre_lines, pre_redflag = [], False
         cleanup_lines = []
         shape_lines = []
+        cov_lines = []
 
     # ---- 结论 ----
     blocking = bool(missing) or bool(hygiene) or bool(img_issues) or bool(b_residual)
@@ -1025,9 +1177,10 @@ def main():
     else:
         print("✅ 通过。"
               + (f"闸A 有 {len(a_hits)} 处待核项（不阻断，照清单核）。" if a_hits else "")
-              + (f"闸B 反向：已登记消除误报 {len(b_tolerant)} 条、页归属错位 {len(b_misplaced)} 条、"
-                 f"全书 0 命中 {len(b_unresolved)} 条、真未登记 {len(b_unreg)} 页（均不阻断）。"
-                 if (b_tolerant or b_misplaced or b_unresolved or b_unreg) else ""))
+              + (f"闸B 反向：已登记消除误报 {len(b_tolerant)} 条、raw 让位命中 {len(b_via_raw)} 条、"
+                 f"页归属错位 {len(b_misplaced)} 条、全书 0 命中 {len(b_unresolved)} 条、"
+                 f"真未登记 {len(b_unreg)} 页（均不阻断）。"
+                 if (b_tolerant or b_via_raw or b_misplaced or b_unresolved or b_unreg) else ""))
     print("-" * 72)
 
     # ---- 落盘 ----
@@ -1052,7 +1205,8 @@ def main():
                   f"- 正向残留 {len(b_residual)} 处" + ("（阻断）" if b_residual else ""),
                   f"- ① 已登记（消除误报）{len(b_tolerant)} 条：台账有这条，放宽匹配即复现（不阻断）",
                   f"- ② 页归属错位 {len(b_misplaced)} 条：台账 phys 与底本实际页不符（不阻断）",
-                  f"- ②附 全书 0 命中 {len(b_unresolved)} 条：old 在声明页与全书都找不到（不阻断）",
+                  f"- ②附 全书 0 命中 {len(b_unresolved)} 条：两种基准都找不到 old（不阻断）",
+                  f"- 附 raw 让位命中 {len(b_via_raw)} 条：body0 未命中、按通改前形态命中（不阻断）",
                   f"- ③ 真未登记 {len(b_unreg)} 页：账上无任何条目可解释（不阻断）"]
         for r in b_residual[:200]:
             lines.append(f"  - {r}")
@@ -1061,6 +1215,8 @@ def main():
                          f"（{r.get('source','')}）")
         for r in b_unresolved[:100]:
             lines.append(f"  - [0命中] phys={r.get('phys','')}「{r['old'][:40]}」（{r.get('source','')}）")
+        for r in b_via_raw[:100]:
+            lines.append(f"  - [raw让位] phys={r.get('phys','')}「{r['old'][:40]}」（{r.get('source','')}）")
         for phys, dl in b_unreg[:50]:
             for l in dl[:5]:
                 lines.append(f"  - [未登记] phys={phys} {l}")
@@ -1078,6 +1234,9 @@ def main():
         if shape_lines:
             lines += ["", "## 脚注号形态（v2.8.0 · 报告项，不阻断）", ""]
             lines.extend(shape_lines)
+        if cov_lines:
+            lines += ["", "## 锚点覆盖（Q3 · 报告项，不阻断）", ""]
+            lines.extend(cov_lines)
         lines.append("")
         with open(audit, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines))

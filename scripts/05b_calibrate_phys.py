@@ -4,8 +4,10 @@
 
 背景与口径：派工中 Agent 写的补丁 `phys` 常**偏页**——它把「读到该错字时翻到的页」记成了该字
 所在页，于是 assemble 在声明页找不到锚，只能走「未命中 → 全局回退」；成批回退本身就是信号。
-本脚本按**与 assemble 完全相同的定位口径**（`_common.find_span` 三级容错：精确 → 容忍换行 →
-去空白/全角折半）把偏页补丁的 `phys` 归位到 `old` 实际所在的页块。
+本脚本按**与施加器相同的匹配语义**（`_common.find_span` 三级容错：精确 → 容忍换行 →
+去空白/全角折半）把偏页补丁的 `phys` 归位到 `old` 实际所在的页块；定位基准为
+**body0 优先、raw 兜底**（`_common.find_span_dual`）——施加器兼容两种 old 形态：
+§3.4 规定的 body0 形态，以及靠通改让位留存的原文形态，只认一种会各漏一半。
 
 用法：
   python 05b_calibrate_phys.py --work <工作目录>            # dry-run（默认，只报告，不写盘）
@@ -42,7 +44,10 @@ import os
 import re
 import sys
 
-from _common import find_span, read_text_cn, same_text, safe_write, collect_systematic_olds, expand_patch_data  # 与 assemble 同一匹配语义；expand_patch_data=2026-10-05 漂移收敛
+from _common import (  # noqa: E402
+    find_span, find_span_dual, build_body0, load_active_patches, read_text_cn,
+    same_text, safe_write, collect_systematic_olds, expand_patch_data,
+)  # 与 assemble 同一匹配语义；expand_patch_data=2026-10-05 漂移收敛
 
 ANCHOR_ITER = re.compile(r"<<<(?:PAGE|SEC)\s+phys=(\d+)[^>]*>>>\n(.*?)(?=\n<<<|\Z)", re.S)
 
@@ -52,9 +57,14 @@ def parse_blocks(struct_text):
     return [(int(m.group(1)), m.group(2)) for m in ANCHOR_ITER.finditer(struct_text)]
 
 
-def locate(blocks, old):
-    """old 在页块序列中的全部命中页（按原文顺序）。"""
-    return [phys for phys, body in blocks if find_span(body, old)]
+def locate(blocks, body0_blocks, old):
+    """old 在页块序列中的全部命中页（按原文顺序）。
+
+    双基准：先 body0（§3.4 规范形态）、后 raw（施加器让位兼容形态），
+    判据统一在 _common.find_span_dual；两者皆无才判 unresolved。
+    """
+    return [phys for phys, body in blocks
+            if find_span_dual(body, body0_blocks.get(phys, ""), old)[0] is not None]
 
 
 def load_patches(path):
@@ -120,8 +130,12 @@ def detect_cross_page(blocks, old):
     return None
 
 
-def classify(c, blocks, sys_olds):
-    """判定单条补丁 → (类别, 归位页 or None, 命中页列表)。类别见模块 docstring。"""
+def classify(c, blocks, body0_blocks, sys_olds):
+    """判定单条补丁 → (类别, 归位页 or None, 命中页列表)。
+
+    syscover 判据保持原样（old 与某条 systematic 的 old 字面全等）；命中页一律
+    按 body0 优先 / raw 兜底判定，故 body0 形态的 old 也能落到 ok / moved / multihit。
+    """
     old, new = c["old"], c.get("new", "")
     try:
         old_phys = int(c["phys"])
@@ -131,7 +145,7 @@ def classify(c, blocks, sys_olds):
         return "noop", None, []
     if old in sys_olds:
         return "syscover", None, []
-    hits = locate(blocks, old)
+    hits = locate(blocks, body0_blocks, old)
     if not hits:
         # P2-B2：unresolved 时检测跨页断裂，给出缩短建议
         cross = detect_cross_page(blocks, old)
@@ -145,7 +159,7 @@ def classify(c, blocks, sys_olds):
     return "multihit", None, hits
 
 
-def process_file(path, blocks, sys_olds, apply_changes):
+def process_file(path, blocks, body0_blocks, sys_olds, apply_changes):
     """处理单个 corrections 文件，返回 (stats, detail_lines, touched) 或 None（解析失败）。"""
     data, entries = load_patches(path)
     if data is None or not entries:
@@ -160,7 +174,7 @@ def process_file(path, blocks, sys_olds, apply_changes):
         if str(c.get("phys", "")).upper() == "ALL" or c.get("systematic"):
             stats["syscover"] += 1
             continue
-        kind, target, hits = classify(c, blocks, sys_olds)
+        kind, target, hits = classify(c, blocks, body0_blocks, sys_olds)
         stats[kind] += 1
         if kind == "moved":
             old_phys = int(c["phys"])
@@ -190,9 +204,13 @@ def main():
     struct_path = os.path.join(B, "fulltext_struct.txt")
     if not os.path.exists(struct_path):
         sys.exit(f"❌ 找不到 {struct_path}（本脚本需要 struct 做定位基准）")
-    blocks = parse_blocks(read_text_cn(struct_path))
+    struct = read_text_cn(struct_path)
+    blocks = parse_blocks(struct)
     if not blocks:
         sys.exit(f"❌ {struct_path} 中未解析到任何 <<<PAGE phys=N ...>>> 页块，终止。")
+    # 与 raw 页块同一套锚、同一份 systematic：body0 优先、raw 兜底（05b 的 ok/moved 判据）
+    # locate 按 phys 查 body0 页块，故这里转 dict（raw blocks 仍保留 list 供顺序/跨页检测用）
+    body0_blocks = dict(parse_blocks(build_body0(struct, load_active_patches(B))))
     corr_files = sorted(glob.glob(os.path.join(B, "corrections", "*.json")))
     if not corr_files:
         print("无 corrections/*.json，无需校准。")
@@ -207,7 +225,7 @@ def main():
     any_touched = False
     parsed_total = 0
     for cf in corr_files:
-        res = process_file(cf, blocks, sys_olds, args.apply)
+        res = process_file(cf, blocks, body0_blocks, sys_olds, args.apply)
         if res is None:
             print(f"\n【{os.path.basename(cf)}】⚠️ JSON 解析失败（既非标准 JSON 也非 JSONL），跳过")
             total["skip"] += 1

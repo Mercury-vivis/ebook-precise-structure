@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """test_01c_add_headings.py —— 标题落 struct（01c）判据回归（v2.3.0）
 
-覆盖四项：
+覆盖五项：
   1. build_specs：headings 优先，chapters 只补齐 headings 未覆盖的篇名（防同篇两条 spec）；
   2. plan_prefix：只认「归一后等值」的行；每锚块最多产出一处（防「原　序」类重复误标）；
   3. 幂等：已带 `#` 的行不再认领 —— 加一遍后再跑，命中数归零；
-  4. norm：去全角/半角空白 + 去句末脚注号。
+  4. norm：去全角/半角空白 + 去句末脚注号；
+  5. headings_missed.json：未命中项落盘，pending（no_equal_line）与已有前缀分开记。
 """
 import importlib.util
 import os
@@ -99,10 +100,44 @@ def t_no_fuzzy():
     print("✅ test_no_fuzzy：只认等值，正文句不被误标")
 
 
+def t_missed_manifest():
+    """未命中清单落盘：no_equal_line 计入 pending，already_prefixed 不计；空清单也落盘。"""
+    import json
+    import tempfile
+    struct = ["<<<PAGE phys=1 book=1 title=前言>>>", "前　言", "正文。",
+              "<<<PAGE phys=2 book=2 title=原序>>>", "原　序", "正文二。"]
+    meta = {"chapters": [{"no": 1, "name": "前言", "phys_start": 1, "phys_end": 1},
+                         {"no": 2, "name": "原序", "phys_start": 2, "phys_end": 2},
+                         {"no": 3, "name": "消失的篇", "phys_start": 3, "phys_end": 3}]}
+    lines = list(struct)
+    for i, _lvl, _t in M.plan_prefix(lines, M.build_specs(meta, 2))[0]:  # 先落一遍前缀
+        lines[i] = "# " + lines[i]
+    hits, missed = M.plan_prefix(lines, M.build_specs(meta, 2))
+    assert hits == [] and len(missed) == 3, (hits, missed)
+    reasons = {m[0]["text"]: m[1] for m in missed}
+    assert reasons["前言"] == "already_prefixed" and reasons["原序"] == "already_prefixed"
+    assert reasons["消失的篇"] == "no_equal_line"
+    with tempfile.TemporaryDirectory() as td:
+        path, total, pending = M.write_missed_manifest(td, missed, os.path.join(td, "fulltext_struct.txt"))
+        doc = json.load(open(path, encoding="utf-8"))
+        assert total == 3 and pending == 1, (total, pending)
+        assert len(doc["items"]) == 3
+        got = {it["text"]: it for it in doc["items"]}
+        assert got["消失的篇"]["expected_range"] == "phys 3"
+        assert "核对" in got["消失的篇"]["action"]
+        assert "无需处理" in got["前言"]["action"]
+        # 空清单也落盘：全部命中时给出可交接凭证
+        p2, t2, pend2 = M.write_missed_manifest(td, [], os.path.join(td, "fulltext_struct.txt"))
+        d2 = json.load(open(p2, encoding="utf-8"))
+        assert t2 == 0 and pend2 == 0 and d2["items"] == []
+    print("✅ t_missed_manifest：未命中清单落盘、pending 与已有前缀分记、空清单亦落盘")
+
+
 if __name__ == "__main__":
     t_norm()
     t_specs_headings_win()
     t_plan_one_per_block()
     t_idempotent()
     t_no_fuzzy()
+    t_missed_manifest()
     print("\n✅ test_01c_add_headings 全部通过")

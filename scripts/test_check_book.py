@@ -17,6 +17,12 @@ v2.3.1 增守（2026-10-24，《中国的历史脉动》实测三类假阳性）
 v2.9.0 增守（2026-11-16，《封建社会》下卷实测）：
   9. 裸 XXX 按「上下文含汉字」判占位；拉丁文献卷次「SS. XXX, 2」不阻断
 
+v4.2.2 增守（2026-11-26，Earth 问题单 · body0 定位口径）：
+  10. §3.4 body0 形态 old 必须能定位，不再成批误报②附 + ③
+  11. 施加器让位兼容的 raw 形态 old 走 raw 兜底，单列 via_raw，不进 unresolved
+  12. 两种基准都找不到的 old 仍须报②附，不得被新口径掩盖
+  13. 05b 对 body0 形态偏页能 moved 归位，syscover 字面全等判据不动
+
 运行：python scripts/test_check_book.py
 """
 import hashlib
@@ -398,6 +404,90 @@ def test_regex_residual_blocks():
     print("✅ test_regex_residual_blocks: 正则型正向残留纳入阻断（附实例）")
 
 
+def test_body0_form_old_located():
+    """§3.4 body0 形态 old：双基准定位后应 placed，不再报②附 + ③。"""
+    tmp = tempfile.mkdtemp(prefix="cb_b0_")
+    struct = [(1, "宪成弟允成(一五四四—一六七○年)，官礼部主事"), (2, "无关页")]
+    out_pages = [(1, "宪成弟允成（一五五四——一六七〇年），官礼部主事"), (2, "无关页")]
+    corr = [
+        {"phys": "ALL", "old": "—", "new": "——", "systematic": True, "reason": "t"},
+        {"phys": "ALL", "old": "○", "new": "〇", "systematic": True, "reason": "t"},
+        {"phys": "ALL", "old": "(", "new": "（", "systematic": True, "reason": "t"},
+        {"phys": "ALL", "old": ")", "new": "）", "systematic": True, "reason": "t"},
+        {"phys": 1, "old": "宪成弟允成（一五四四——一六七〇年）",
+         "new": "宪成弟允成（一五五四——一六七〇年）", "reason": "t"},
+    ]
+    work, out = build(tmp, struct, corr, out_pages)
+    rc, o = run(work, out)
+    check("body0 形态应 exit 0", rc == 0)
+    check("body0 形态不得报②附", "②附 全书 0 命中 1 条" not in o)
+    check("body0 形态③ 应归零", "③ 真未登记：逐页比对无未登记差异" in o)
+    print("✅ test_body0_form_old_located: body0 形态 old 命中，②附/③ 归零")
+
+
+def test_true_zero_hit_still_reported():
+    """反例：两种基准都找不到的 old 仍须报②附，不得被新口径掩盖。"""
+    tmp = tempfile.mkdtemp(prefix="cb_zh_")
+    struct = [(1, "甲乙丙丁"), (2, "戊己庚辛")]
+    out_pages = [(1, "甲乙丙丁"), (2, "戊己庚辛子")]
+    corr = [{"phys": 1, "old": "根本不存在的长句子", "new": "替", "reason": "t"}]
+    work, out = build(tmp, struct, corr, out_pages)
+    rc, o = run(work, out)
+    check("真0命中应 exit 0（报告项不阻断）", rc == 0)
+    check("真0命中仍报②附 1 条", "②附 全书 0 命中 1 条" in o)
+    print("✅ test_true_zero_hit_still_reported: 真 0 命中未被新口径掩盖")
+
+
+def test_find_span_dual_three_ways():
+    """_common.find_span_dual：body0 优先 / raw 兜底 / 皆无三向独立。"""
+    from _common import find_span_dual
+    kind, sp = find_span_dual("宪成弟允成(一五四四—一六七○年)",
+                              "宪成弟允成（一五四四——一六七〇年）",
+                              "宪成弟允成（一五四四——一六七〇年）")
+    check("body0 形态优先命中", kind == "body0" and sp is not None)
+    kind, sp = find_span_dual("又使得齐框公", "又使得齐桓公", "又使得齐框")
+    check("raw 让位形态兜底命中", kind == "raw" and sp is not None)
+    kind, sp = find_span_dual("甲乙", "丙丁", "风马牛不相及的长句子")
+    check("两基准皆无返回 None", kind is None and sp is None)
+    print("✅ test_find_span_dual_three_ways: body0 / raw / 皆无 三向判定")
+
+
+def test_resolve_placements_dual_basis():
+    """闸B 定位：raw 让位形态进 placed + via_raw，真不存在进 unresolved。"""
+    import check_book as CB
+    sys = [{"systematic": True, "old": "齐框", "new": "齐桓", "merge": False, "regex": False}]
+    raw = {1: "又使得齐框公"}
+    b0 = {1: CB._apply_records(raw[1], sys)}
+    recs = [
+        {"phys": 1, "old": "又使得齐框", "new": "又使得齐桓"},
+        {"phys": 1, "old": "完全不存在的长句子", "new": "替"},
+    ]
+    placed, misplaced, unresolved, tolerant, via_raw = CB._resolve_placements(recs, raw, b0)
+    check("raw 让位记录进 placed", 1 in placed and len(placed[1]) == 1)
+    check("raw 让位记录单列 via_raw", len(via_raw) == 1)
+    check("真不存在进 unresolved", len(unresolved) == 1)
+    print("✅ test_resolve_placements_dual_basis: raw 兜底与真未定位分流")
+
+
+def test_05b_dual_basis_and_syscover():
+    """05b：body0 形态偏页可 moved 归位；syscover 字面全等判据不动。"""
+    import importlib
+    from _common import build_body0
+    m = importlib.import_module("05b_calibrate_phys")
+    struct = "\n".join(f"<<<PAGE phys={p}>>>\n{t}" for p, t in
+                       [(1, "甲页无"), (2, "孔尚任(一六四八—一七一八年)")])
+    sys = [{"systematic": True, "old": "—", "new": "——", "merge": False, "regex": False}]
+    b0_blocks = dict(m.parse_blocks(build_body0(struct, sys)))
+    raw_blocks = m.parse_blocks(struct)
+    c = {"phys": 1, "old": "孔尚任（一六四八——一七一八年）", "new": "X"}
+    kind, target, hits = m.classify(c, raw_blocks, b0_blocks, set())
+    check("body0 形态偏页应 moved", kind == "moved" and target == 2)
+    kind2, _, _ = m.classify({"phys": 1, "old": "—", "new": "——"},
+                             raw_blocks, b0_blocks, {"—"})
+    check("syscover 字面全等判据保持", kind2 == "syscover")
+    print("✅ test_05b_dual_basis_and_syscover: body0 偏页归位 + syscover 不动")
+
+
 if __name__ == "__main__":
     test_three_classes()
     test_residual_blocks()
@@ -412,6 +502,11 @@ if __name__ == "__main__":
     test_preprocess_closure_headings()
     test_regex_self_matching_not_blocking()
     test_regex_residual_blocks()
+    test_body0_form_old_located()
+    test_true_zero_hit_still_reported()
+    test_find_span_dual_three_ways()
+    test_resolve_placements_dual_basis()
+    test_05b_dual_basis_and_syscover()
     if fails:
         print(f"❌ test_check_book 失败 {len(fails)} 项：")
         for f in fails:

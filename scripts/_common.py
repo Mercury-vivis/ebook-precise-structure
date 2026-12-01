@@ -23,6 +23,8 @@ import hashlib  # make_staging_dir：work 绝对路径取摘要（同名 work �
 import shutil  # reset_staging_dir：暂存区整体重建
 import tempfile  # make_staging_dir：暂存区落系统临时目录
 import time  # reset_staging_dir：同步盘释放句柄有延迟，清理重试之间要等待
+import bisect  # 清单抽取：按预建行起点把字符位置换算成行号（大书逐表 count("\n") 太慢）
+from collections import defaultdict  # build_body0：systematic 同 old 多 new 的冲突归并
 
 # ---- 解释器守卫（v1.30.0）：本模块被 import 即生效 ----
 # 调用方（含 agent 平台）用哪个解释器唤起脚本不受技能控制，故把选择权收回脚本自身：
@@ -53,6 +55,21 @@ def _norm_fast(s):
     if _FW_RE.search(s):
         s = _FW_RE.sub(lambda m: chr(ord(m.group()) - 0xFEE0), s)
     return _WS_RE.sub("", s)
+
+
+# ---- 行级比对归一（标题落前缀 / 注文行匹配共用同一把尺）----
+# 与 _norm_fast 的分工：_norm_fast 保留 \u3000 以便位置映射回原文；此处要的是
+# 「两句是不是同一句」的等价判定，空白全删（含全角空格），并去掉句末数字脚注号
+# `(12)`——OCR 常把注号粘在句末，去与不去会让同一行判成两行。
+# 01c_add_headings（标题）与 00g_mark_footnotes（注文）都用它：比对口径若各写一份，
+# 改一处忘另一处就会出现「标题认得出、注文认不出」这类静默漂移。
+_FN_MARK_RE = re.compile(r"\(\d+\)")
+_ANY_WS_RE = re.compile(r"[\s\u3000]+")
+
+
+def norm_line(s):
+    """行级比对归一：删除全部空白（含全角空格）+ 删除句末数字脚注号 `(N)`。"""
+    return _FN_MARK_RE.sub("", _ANY_WS_RE.sub("", s or ""))
 
 
 # 「仅容忍换行」正则的进程内缓存（无上限）。
@@ -105,6 +122,28 @@ def find_span(hay, needle):
     return start, end
 
 
+def find_span_dual(raw_body, body0_body, old):
+    """逐页补丁定位的单一判据：body0 优先、raw 兜底。
+
+    §3.4 规定逐页 `old` 写 body0 形态；施加器同时兼容「通改前原文形态」的长锚——
+    通改对逐页补丁声明区间让位后，该形态原样留存并被施加（见 apply_corrections
+    的 per_phys 段注释）。只用一种基准会各漏一半：check_ledger 曾只认 body0，
+    check_book / 05b 曾只认 raw。本函数把两种基准的优先级固定在一处：
+    body0 命中判规范形态，raw 命中判让位形态，两者皆无才是真账/底本不一致。
+
+    返回 (kind, span)：kind ∈ {"body0", "raw"}；皆无返回 (None, None)。
+    """
+    if not old:
+        return None, None
+    sp = find_span(body0_body or "", old)
+    if sp is not None:
+        return "body0", sp
+    sp = find_span(raw_body or "", old)
+    if sp is not None:
+        return "raw", sp
+    return None, None
+
+
 def iter_spans(body, needle):
     """容忍匹配取 needle 在 body 中的**全部** span（与 find_span 同一匹配语义）。
 
@@ -133,6 +172,33 @@ def compile_linebreak(old):
     全半角规则互相命中，命中判定失去意义、残留自检也无从判定。
     预编译后逐页 search，避免 345 条 × N 页重复构造正则。"""
     return _lb_re(old.replace("\n", "").replace("\r", ""))
+
+
+def build_body0(struct, active):
+    """struct 施加全部 active systematic 通改 → body0（逐页补丁 old 的判定基准）。
+
+    三处校验共用此单一实现（check_ledger 可落地性 / check_book 闸B 反向 /
+    05b phys 归位）。与 apply_corrections 同口径：裸 sub，不做 yield 让位
+    （那是施加侧行为，不影响「这条 old 在通改后正文里找不找得到」这个判断）。
+    同 old 多 new 的冲突项不参与构造（取不到唯一形态，交给冲突项单独报）。
+    """
+    sys_map = defaultdict(set)
+    for e in active:
+        # 三处消费者的记录字段不全一致：check_ledger.load_entries 带 merge 键，
+        # check_book.load_active_patches 默认只给核心键；一律用 .get 容错。
+        if e.get("systematic") and e.get("old") and not e.get("merge"):
+            sys_map[(e["old"], e.get("regex"))].add(e.get("new", ""))
+    body = struct
+    for (old, is_rx), news in sys_map.items():
+        if len(news) != 1:
+            continue
+        new = next(iter(news))
+        try:
+            rx = re.compile(old) if is_rx else compile_linebreak(old)
+            body = rx.sub((lambda m, n=new: m.expand(n)) if is_rx else new, body)
+        except re.error:
+            continue
+    return body
 
 
 def _idem_skip(body, s, e, old, new):
@@ -439,6 +505,74 @@ def _page_blocks(text):
         start = m.end()
         end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
         blocks[ph] = text[start:end]
+    return blocks
+
+
+def cn2int(s):
+    """中文数字 → int，全库唯一实现。
+
+    「三万」30000，「三万五千」35000，「两万余人」20000，「十余万」100000，「二十五」25。
+    支持到「万/亿」分段；「一万五」这类口语省略式不支持（军史正文极少见，如遇按 10005 计）。
+
+    为什么放在这里而不是各脚本各写一份：章号解析（`_argue.extract_claims`）与数值核查
+    （`check_numbers`）都要它。此前两份实现分家，且 `_argue` 那份遇到「万」直接返回 0
+    （万不在数字表里，被当作未知字跳过），属**静默错值**——不会报错，只会把「三万」算成 3。
+    """
+    if not s:
+        return 0
+    digits = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    mults = {"十": 10, "百": 100, "千": 1000}
+    secs = {"万": 10000, "亿": 100000000}
+    total = section = num = 0
+    for ch in s:
+        if ch in digits:
+            num = digits[ch]
+        elif ch in mults:
+            section += (num or 1) * mults[ch]
+            num = 0
+        elif ch in secs:
+            section = (section + num) * secs[ch]
+            total += section
+            section = num = 0
+        # 余/多 等约数词直接跳过
+    return total + section + num
+
+
+def cn_num(n):
+    """整数转中文数字（1–99），供交付件的节号使用。
+
+    02 的节号此前两路径各写一套：PDF 用 `## 三、`（中文）、三轨部分又用 `## 3、`（阿拉伯），
+    EPUB 用 `## 3.`（阿拉伯加点）。同一份交付件里三种体例，读者翻到「3、」会疑心少了一节。
+    统一到「中文数字 + 顿号」，与「一、二、」一致。超过 99 节的书不存在，越界原样返回数字。
+    """
+    if not isinstance(n, int) or n < 1 or n > 99:
+        return str(n)
+    digits = "零一二三四五六七八九"
+    if n < 10:
+        return digits[n]
+    tens, ones = divmod(n, 10)
+    head = "" if tens == 1 else digits[tens]
+    return head + "十" + (digits[ones] if ones else "")
+
+
+def page_blocks_by_book(text):
+    """按页锚切成「原书印页号(str) -> 页块文本」，无印页的书退回 phys。
+
+    为什么另立一个（与 `_page_blocks` 并存，属有意分叉）：笔记的引用锚写的是
+    `（原书页 M）`——即 book，不是 phys。论点—证据表要按笔记的锚回查原文，
+    用 phys 作键会整列定位失败（offset≠0 的书全部落空）。
+    两者解析的是**同一锚格式**：改锚写法必须两处同改（见 `_meta/SKILL_DEPENDENCY.md`
+    的 ebook 契约表，`check_drift.py` 的 D 系列看守）。
+    """
+    blocks = {}
+    pat = re.compile(r"<<<PAGE\s+phys=(\d+)(?:\s+book=(\d+))?[^>]*>>>")
+    ms = list(pat.finditer(text))
+    for i, m in enumerate(ms):
+        key = m.group(2) or m.group(1)
+        start = m.end()
+        end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+        blocks[key] = text[start:end]
     return blocks
 
 
@@ -1155,6 +1289,18 @@ def check_meta_keys(meta, quiet=False):
             pairs = "、".join(f"{k}→{BOOK_META_LEGACY[k]}" for k in legacy)
             print(f"⚠ book_meta 残留同义旧键（{pairs}）——读方已只认权威键，这几键当前不生效，"
                   f"请删除以免旁人再读错", file=sys.stderr)
+        # 章级类型（可选键）两档提示：写法不合法 / 与书级不同（后者是提醒，不是错）
+        _bad = chapter_type_problems(meta.get("chapters") or [])
+        if _bad:
+            _d = "、".join(f"ch{no:02d}「{raw}」" for no, _nm, raw in _bad[:6])
+            print(f"⚠ book_meta.chapters[].type 写法不可识别：{_d}"
+                  f"——须以类号 ①–⑪ 开头（如 `④ 制度/沿革型`），否则该章按书级类型处理",
+                  file=sys.stderr)
+        _ov = chapter_type_overrides(meta.get("chapters") or [], meta.get("type") or "")
+        if _ov:
+            _d = "、".join(f"ch{no:02d}→{t[:1]}" for no, _nm, t in _ov[:8])
+            print(f"ℹ 章级类型覆写 {len(_ov)} 章：{_d}——这些章按各自类型写笔记与卡片",
+                  file=sys.stderr)
     return missing, legacy
 
 
@@ -1236,6 +1382,7 @@ BRIEF_NOTES_SPEC = [
     "- 忠实原文，数字/人名/年代/术语不臆造",
     "- 每条带原书页码锚点（原书页 M 或 SEC idx=N）",
     "- 正文叙述段严守铁律：转述、禁整段原文搬运、金句每节≤2句、占原篇幅≤40%",
+    "- 引文红线：单条原文直引 ≤100 字（超则断引或转述）；全书引文合计 ≤ 原书总字数的 5%",
 ]
 
 
@@ -1281,8 +1428,12 @@ def brief_sections(meta, *, chapters=None, simplify_leak=None, candidates=None,
                          f"book=原书印页(book=phys-{offset})")
 
     # ── 章节切分（全书表；分组级调用方通常不取本段）
+    # 章级类型覆写：书级类型管全书，管不了跨类型的章（如地理书里夹一章制度沿革）。
+    # 覆写章必须在派工时就标出来——否则 Agent 照书级模板写，字段对不上本章内容，
+    # 且这种错**四道闸全查不出**（格式合规、语义错）。
     chap_lines = []
     if chapters:
+        _ov = {no: t for no, _nm, t in chapter_type_overrides(chapters, book_type)}
         for ch in chapters:
             no = ch.get("no", 0)
             name = ch.get("name", "")
@@ -1290,7 +1441,16 @@ def brief_sections(meta, *, chapters=None, simplify_leak=None, candidates=None,
             extra = ""
             if isinstance(ch.get("chars"), int):
                 extra = f"，{ch['chars']}字"
-            chap_lines.append(f"- ch{no:02d} {name}：phys{ps}-{pe}{extra}")
+            _mark = ""
+            if no in _ov:
+                _mark = (f"　**◀ 本章类型：{_ov[no]}（覆写书级 {book_type[:1]}）**"
+                         f"——按该型模板写本节卡片字段，不要套书级模板")
+            elif chapter_type(ch, book_type):
+                _mark = ""  # 与书级同型，不啰嗦
+            chap_lines.append(f"- ch{no:02d} {name}：phys{ps}-{pe}{extra}{_mark}")
+        if _ov:
+            chap_lines.insert(0, f"- ⚠ 本书有 {len(_ov)} 章类型与书级不同（上方标 ◀ 者）："
+                                 f"这些章的卡片字段按**本章类型**取，其余章按书级 {book_type[:1]}。")
     else:
         chap_lines.append("- （chapters/_chapters.json 不存在，请先跑 pipeline_split.py）")
 
@@ -1316,10 +1476,60 @@ def brief_sections(meta, *, chapters=None, simplify_leak=None, candidates=None,
             if key in simplify_leak:
                 simp_lines.append(f"- {key}：{simplify_leak[key]}")
 
+    # ── OCR 低分页：把「该先看哪几页」直接送到精读组手上
+    # 页级置信度由 01a_ocr.py 落盘（ocr_lowscore_pages.md）。没有这份文件＝非 OCR 路径
+    # （EPUB 提取）或 OCR 未记录分数，不是错误，给一行说明即可。
+    ocr_lines = []
+    _ocrp = os.path.join(work, "ocr_lowscore_pages.md") if work else ""
+    if _ocrp and os.path.isfile(_ocrp):
+        try:
+            _raw = read_text_cn(_ocrp).splitlines()
+            ocr_lines = [ln for ln in _raw
+                         if ln.strip() and not ln.startswith(("# ", ">"))]
+            ocr_lines.insert(0, "> 以下页 OCR 引擎自评置信度偏低，**错字密度显著高于全书平均**。"
+                                "请优先回看原图核对这几页，不必对全书平均用力；"
+                                "均分低不等于必错，但漏校多出于此。")
+        except Exception:
+            ocr_lines = []
+    if not ocr_lines:
+        ocr_lines = ["（无 ocr_lowscore_pages.md：底本走 EPUB 提取，或 OCR 未记录页级置信度）"]
+
+    # ── 各章须覆盖的核心对象：防漏清单（probe_coverage.py --checklist 生成）
+    cov_lines = []
+    _covp = os.path.join(work, "coverage_checklist.md") if work else ""
+    if _covp and os.path.isfile(_covp):
+        try:
+            _raw = read_text_cn(_covp).splitlines()
+            cov_lines = [ln for ln in _raw
+                         if ln.strip() and not ln.startswith(("# ", ">"))]
+            cov_lines.insert(0, "> 以下为各章**绕不过去的对象与量级**（底本里跨页反复出现的专名、"
+                                "该章最大数量）。写笔记时逐项自问「写到了吗」——"
+                                "写少了读者就答不出这一章。不是判分表，含少量通用词，按需取用。")
+        except Exception:
+            cov_lines = []
+    if not cov_lines:
+        cov_lines = ["（无 coverage_checklist.md：跑 `probe_coverage.py --checklist` 生成）"]
+
     patt_lines = ["> 以下为多卷精读中反复出现的漏校模式，纠错时请特别留意，但须结合本书语境确认，不臆改。"]
     patt_lines += [f"{i}. {t}" for i, t in enumerate(BRIEF_MISS_PATTERNS, 1)]
 
     rule_lines = [f"{i}. {t}" for i, t in enumerate(BRIEF_IRON_RULES, 1)]
+
+    # 全书论证骨架（Q9-甲）：模板要等笔记写完全部章才生成得出来（底数来自笔记），
+    # 故此处只给要求与入口，不塞数据。未填的后果是 02 第 2 节显式标「未填」——
+    # 既不会静默缺失，也不假装完成。
+    skeleton_lines = [
+        "> 本节不是一次性任务：**笔记全部写完后跑一次 assemble**，会按章生成 "
+        "`work/argument_skeleton.md`（每章附前 3 条已抽主张作参照），再回来填它。",
+        "",
+        "必填三件（骨架要回答「作者要证明什么、由哪几章承担、在跟谁争论」）：",
+        "1. **核心命题**一句话——作者全书要证明的判断，不是内容概述；",
+        "2. 每条**分论点**写明**承担章节**与**证据类型**（原始档案／考古实物／前人研究／统计推断／文本细读）；",
+        "3. **与谁争论**写具体人名与著作；书中确有没点名论敌的，写「未见明确论敌」，**不要编**。",
+        "",
+        "改完重跑 assemble，02 第 2 节自动替换为正文。**这一步脚本替不了**："
+        "Q6 的跨章线索只能给出「都提到同一个词」，给不出论证层级——硬做会产出看着成套、实则无意义的表。",
+    ]
 
     all_sections = [
         ("book_info", "书籍信息", book_info),
@@ -1327,6 +1537,9 @@ def brief_sections(meta, *, chapters=None, simplify_leak=None, candidates=None,
         ("outputs", "双产出要求", outputs),
         ("candidates", "高频通改候选", cand_lines),
         ("proper_names", "跨卷专名标准（已确认·仅供参考·不自动改字）", pn_lines),
+        ("ocr_quality", "OCR 低分页（优先核对原图）", ocr_lines),
+        ("coverage_hint", "各章须覆盖的核心对象（防漏清单·写笔记时逐项自问）", cov_lines),
+        ("skeleton", "全书论证骨架（写完全部笔记后必填·脚本给不了）", skeleton_lines),
         ("simplify", "简繁码位抖动结论", simp_lines),
         ("patterns", "常见漏校模式提示（来自多卷精读实战·软提示·不强制）", patt_lines),
         ("rules", "执行铁律", rule_lines),
@@ -2159,6 +2372,431 @@ def note_anchor_range_report(compiled_notes, chapters, kind="SEC"):
         + f"）：跨{unit}引用须在笔记里写明（「属第N章」等），不得笼统称「均落入」{tail}")
 
 
+# ── 图表与征引文献清单（Q14，2026-11-29）──────────────────────────────
+#
+# 为什么单列：03 里表格上万行、图引用上万处，全埋在正文里。写讲稿要查「某战役的
+# 兵力表在哪一页」「这本书引了哪些一手史料」，翻正文找不动；而这两样恰恰是
+# 精读产物里**最像检索工具**的东西——读者要的不是又一次叙述，是索引。
+#
+# 边界：只做抽取与索引，不做判定。表重建得好不好、书目条目齐不齐，归人核。
+# 抽取全部用形态判据（表＝连续管道行；书目＝独立标题行 + 条目形态行），不猜语义——
+# 猜错的清单比没有清单更坏，因为它会被当成书的内容引用。
+#
+# 时序：清单一律从**交付目录的 03** 抽（那是权威底本），不从 work/fulltext_struct 抽；
+# 抽完把 03 的 sha256 记进 json，assemble 渲染时复核——03 改过而清单没重跑，
+# 页号就是旧页号，必须当场报出来，不能静默沿用。
+
+INV_JSON = "inventory.json"
+INV_MD = "inventory.md"
+INV_SCRIPT = "10_inventory.py"
+
+_INV_ANCHOR_RE = re.compile(
+    r"<<<(?:PAGE\s+phys=(\d+)(?:\s+book=(\d+|None))?|SEC\s+idx=(\d+))[^>]*>>>")
+_PIPE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
+_PIPE_SEP_RE = re.compile(r"^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$")
+_HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.S | re.I)
+_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*[\"']([^\"']+)[\"'][^>]*>|!\[([^\]]*)\]\(([^)\s]+)")
+_CAP_TABLE_RE = re.compile(r"^(?:\*\*)?\s*表\s*[0-9０-９一二三四五六七八九十百]+"
+                           r"(?:\s*[-－—.．·]\s*[0-9０-９一二三四五六七八九十百]+)?")
+_CAP_FIG_RE = re.compile(r"图\s*[0-9０-９一二三四五六七八九十百]+"
+                         r"(?:\s*[-－—.．·]\s*[0-9０-９一二三四五六七八九十百]+)?")
+
+# 书目节标题：只认**整行等于**这些词（可带 # 前缀或加粗）。正文里「参见参考文献」不匹配。
+# 「书目」放最后：交替式按顺序匹配，长词在前才不会只吃掉后缀。
+_BIB_TITLE_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:\*\*)?\s*(主要参考文献|参考文献|征引书目|引用书目|主要参考书目|参考书目|"
+    r"征引文献|引用文献|selected\s+bibliography|bibliography|references|works\s+cited|书目)"
+    r"\s*(?:\*\*)?\s*[:：]?\s*$", re.I)
+# 中文条目：可选列表符/序号 + 《书名》
+# 中文条目两种常见起法：`《书名》，作者，出版` 与 `作者：《书名》，出版`（后者见《孙子兵法》
+# 的「李零：《兵以诈立》，中华书局2006年版」）。前置的作者串限 20 字且不含句读——上限只为挡住
+# 明显是句子的前缀（「本书第三章所述内容见」），真正拦正文靠下面的**引用证据**判据。
+_BIB_CN_RE = re.compile(
+    r"^(?:[-*]\s*)?(?:[（(]?\d{1,3}[）).、]?\s*|[①-⑳]\s*)?"
+    r"(?:([^，。；：、]{1,20})[：:]\s*)?(《[^》]{1,80}》)(.*)$")
+# 年份：不能用 `\b`——汉字也是 word 字符，「商务印书馆2001年版」里数字与汉字之间没有边界，
+# `\b2001\b` 一个都匹配不到（初版实测 year 全空）。改用「前后不是数字」断言，中英通用。
+_BIB_EN_YEAR_RE = re.compile(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)")
+_BIB_AUTHOR_RE = re.compile(r"(?:著|编著|主编|编|译|校|校注|整理|注|撰)$")
+_BIB_PUB_RE = re.compile(r"出版社|书局|印书馆|出版公司|大学出版社|文献出版社|古籍出版社|"
+                         r"人民出版社|三联|书店|书社|Press|Publishing|Publisher", re.I)
+# 页码字段也算引用证据：`第110页`、`pp.226-259`。脚注体例的书目条目常常只有作者+书名+页码，
+# 没有出版项也没有年份，若不认页码，`13.李济：《东北史纲》,…pp.226-259。` 会被当成正文误杀。
+_BIB_PAGE_RE = re.compile(r"第\s*[0-9一二三四五六七八九十百]+\s*[-－—~～]?\s*[0-9一二三四五六七八九十百]*\s*页"
+                          r"|pp?\.\s*\d+", re.I)
+# 英文条目：`姓氏, 名` 起头（`Betancourt, Philip.` / `Barrett, John C., and …`）。
+# **只认这个形态**——初版判据是「大写起头 + 含年份 + 有逗号」，实测把正文段落一并吞进来：
+# 《Oxford Handbook of the Bronze Age Aegean》的 BIBLIOGRAPHY 节抽到 2,516 条，
+# 其中大半是夹着 `(Betancourt 1985)` 这类夹注的叙述句。
+_BIB_EN_HEAD_RE = re.compile(
+    r"^(?:[-*]\s*)?(?:\[\d+\]\s*)?[A-Z][\w'’\-\.]*(?:[ \-][A-Z][\w'’\-\.]*)?,\s*(?:[A-Z]\.|[A-Z][a-z])")
+
+
+def _inv_line_starts(text):
+    """每行起点偏移（与 text.split("\\n") 的行一一对应）。"""
+    return [0] + [m.end() for m in re.finditer("\n", text)]
+
+
+def inv_anchor_index(text):
+    """页锚索引 [(pos, 标签)]；标签 PDF 写「phys/原书页」，EPUB 写「SEC N」。"""
+    out = []
+    for m in _INV_ANCHOR_RE.finditer(text):
+        phys, book, sec = m.group(1), m.group(2), m.group(3)
+        if sec is not None:
+            lab = f"SEC {sec}"
+        elif book and book != "None":
+            lab = f"{phys}/{book}"
+        else:
+            lab = f"{phys}/—"
+        out.append((m.start(), lab))
+    return out
+
+
+def _inv_where(anchor_pos, anchor_labs, pos):
+    """位置 → 所属页标签（取不超过该位置的最后一个锚）。"""
+    i = bisect.bisect_right(anchor_pos, pos) - 1
+    return anchor_labs[i] if i >= 0 else "—"
+
+
+def _is_bib_group_heading(s):
+    """书目节内的**分组小标题**：单字母（A/B/C…）或很短的类目名（中文著作/外文文献…）。
+
+    为什么要单独认：中文书的书目常按拼音首字母分组（`## B`、`## C`），这些标题与
+    「引用书目」同级，若按「同级标题即结束」划区间，第一节之后的条目全部丢失——
+    实测《东晋南朝侨州郡县与侨流人口研究》即此型，它的 128 条书目分布在 20 多个字母组里。
+    """
+    t = s.lstrip("#").strip().strip("*").strip()
+    if not t or len(t) > 16 or t.startswith("《"):
+        return False
+    if re.fullmatch(r"[A-Za-zΑ-Ωα-ω]", t):
+        return True
+    return bool(re.match(r"^(?:中文|外文|英文|日文|西文|专著|论文|史料|文献|报刊|档案|资料|著作|论文类|图书)", t))
+
+
+def _parse_bib_item(s):
+    """单行书目条目 → (form, {title, author, pub, year, raw})；不认形态返回 (None, None)。
+
+    **解析失败不猜**：认不出作者/出版就留空，整行原文照录（raw）——书目条目的价值
+    首先在「这本书引了什么」，拆字段是加分项，拆错会让人按错的作者去查。
+    """
+    m = _BIB_CN_RE.match(s)
+    if m:
+        lead, title, rest = (m.group(1) or "").strip(), m.group(2), m.group(3)
+        parts = [p.strip(" ．。;；") for p in re.split(r"[，,]", rest) if p.strip(" ．。;；")]
+        author = next((p for p in parts if _BIB_AUTHOR_RE.search(p)), "") or lead
+        pub = next((p for p in parts if _BIB_PUB_RE.search(p)), "")
+        ym = _BIB_EN_YEAR_RE.search(rest)
+        year = ym.group(1) if ym else ""
+        if not pub and year:                     # 有些条目只写「中华书局1980年版」，已含 pub 词
+            pub = next((p for p in parts if year in p), "")
+        # 挡正文误入：无引用证据（出版项/年份/页码/著编译校）+ 长句（>55 字）+ 句末标点，三者同时成立才拒。
+        # 为什么这么窄：古籍书目本就只写「（唐）姚思廉：《陈书》」，没有出版项也没有年份，
+        # 若只按「有无证据」一刀切，实测 393 本里误杀 374 行、其中大半是真条目
+        # （《中国历史地貌与古地图研究》整个引用书目都是「（朝代）作者：《书名》」形态）。
+        # 只拒长到不可能是条目的句子。
+        if not (pub or year or _BIB_AUTHOR_RE.search(author or "") or _BIB_PAGE_RE.search(rest)):
+            if len(s) > 55 and re.search(r"[。！？]\s*$", s):
+                return None, None
+        return "cn", {"title": title, "author": author, "pub": pub, "year": year, "raw": s}
+    # 英文条目：`姓氏, 名` 起头，年份须在前 90 字符（正文夹注的年份常在中后段）
+    if len(s) >= 20 and _BIB_EN_HEAD_RE.match(s):
+        ym = _BIB_EN_YEAR_RE.search(s[:90])
+        if ym:
+            return "en", {"title": "", "author": "", "pub": "", "year": ym.group(1), "raw": s}
+    return None, None
+
+
+def build_inventory(text, md_name="", md_sha256=""):
+    """从 03 正文抽取表 / 图 / 征引书目 → dict（含 03 指纹，供 assemble 复核时效）。"""
+    lines = text.split("\n")
+    n = len(lines)
+    starts = _inv_line_starts(text)
+    anchors = inv_anchor_index(text)
+    apos = [a[0] for a in anchors]
+    alabs = [a[1] for a in anchors]
+
+    def _where_line(idx):
+        return _inv_where(apos, alabs, starts[idx] if idx < len(starts) else len(text))
+
+    # ---- 表 ----
+    tables, i = [], 0
+    while i < n:
+        if not _PIPE_ROW_RE.match(lines[i]):
+            i += 1
+            continue
+        j = i
+        while j < n and _PIPE_ROW_RE.match(lines[j]):
+            j += 1
+        block = lines[i:j]
+        if len(block) >= 2:                     # 单行管道串不成表
+            has_sep = bool(_PIPE_SEP_RE.match(block[1]))
+            header = block[0]
+            data = block[2:] if has_sep else block[1:]
+            # 单元格按「未转义的竖线」切：00b 重建的表会用 `\|` 表示单元格内的竖线，
+            # 裸 split("|") 会把一个单元格切成两列，列数整列虚高。
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", header.strip().strip("|"))]
+            cap = ""
+            for k in range(i - 1, max(-1, i - 4), -1):   # 只查最近的非空行
+                s = lines[k].strip().strip("*").strip()
+                if not s:
+                    continue
+                if _CAP_TABLE_RE.match(s):
+                    cap = s[:60]
+                break
+            tables.append({"kind": "pipe", "line": i + 1, "where": _where_line(i),
+                           "rows": len(data), "cols": len(cells),
+                           "hmax": max((len(c) for c in cells), default=0),
+                           "header": " / ".join(c for c in cells if c)[:70],
+                           "caption": cap, "has_sep": has_sep})
+        i = j
+    # HTML 表（路径三 book_ocr 产出、06 图版页）
+    for m in _HTML_TABLE_RE.finditer(text):
+        seg = m.group(0)
+        first_row = seg.split("</tr>")[0] if "</tr>" in seg else seg
+        head_cells = re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", first_row, re.S | re.I)
+        head_txt = " / ".join(re.sub(r"<[^>]+>", "", c).strip() for c in head_cells if c.strip())[:70]
+        tables.append({"kind": "html", "line": text.count("\n", 0, m.start()) + 1,
+                       "where": _inv_where(apos, alabs, m.start()),
+                       "rows": max(0, len(re.findall(r"<tr\b", seg, re.I)) - 1),
+                       "cols": len(head_cells),
+                       "hmax": max((len(re.sub(r"<[^>]+>", "", c)) for c in head_cells), default=0),
+                       "header": head_txt or "（HTML 表，无表头单元格）",
+                       "caption": "", "has_sep": True})
+    tables.sort(key=lambda t: t["line"])
+
+    # ---- 图 ----
+    figures = []
+    for m in _IMG_RE.finditer(text):
+        if m.group(1):
+            path, alt = m.group(1), ""
+            am = re.search(r"alt\s*=\s*[\"']([^\"']*)[\"']", m.group(0), re.I)
+            if am:
+                alt = am.group(1).strip()
+        else:
+            path, alt = m.group(3), (m.group(2) or "").strip()
+        ln = bisect.bisect_right(starts, m.start())     # 1 起的行号
+        cap = ""
+        # 题注只在**上一行 / 下一行**找：本行是图本身（`![]()` 或 `<img>`），
+        # 拿本行当题注会把 markdown 源码整段抄进清单（实测输出 `![图 2-1 …](fig/…png)`）。
+        for k in (ln - 2, ln):
+            if 0 <= k < n:
+                cm = _CAP_FIG_RE.search(lines[k])
+                if cm:
+                    cap = lines[k].strip()[cm.start():][:60]
+                    break
+        # 邻近文本：图题多半在图上一行或下一行，但 book_ocr 常只给 alt="Image"。
+        # 抽上一行非空、非图、非 anchor 的文字，给读者一个「这幅图在讲什么」的把手。
+        near = ""
+        for k in range(ln - 2, max(-1, ln - 6), -1):
+            s = lines[k].strip()
+            # 短残片（「…品院局」这类 OCR 碎片）当上下文只会添噪声，宁缺
+            if len(s) < 8 or s.startswith("<") or s.startswith("<<<") or _IMG_RE.search(s):
+                continue
+            near = s[:40]
+            break
+        figures.append({"line": ln, "where": _inv_where(apos, alabs, m.start()),
+                        "path": path, "alt": alt, "caption": cap, "near": near})
+
+    # ---- 征引书目 ----
+    # 划区间的两个坑：① 内部分组小标题（`## B`、`## 中文著作`）与书目节同级，
+    # 一刀切「同级标题即结束」会让《东晋南朝侨州郡县》这类按拼音字母分组的书一条都抽不到；
+    # ② 无 `#` 前缀的书目节（裸行标题）没有结束标记，会一路扫到文件末。
+    # 故：分组小标题放行，非分组标题截断，另以「连续 40 行无条目」兜底收尾。
+    bib, i = [], 0
+    while i < n:
+        s0 = lines[i].strip()
+        if not _BIB_TITLE_RE.match(s0):
+            i += 1
+            continue
+        level = len(s0) - len(s0.lstrip("#")) if s0.startswith("#") else 0
+        j, miss = i + 1, 0
+        while j < n:
+            s = lines[j].strip()
+            if level and s.startswith("#") and (len(s) - len(s.lstrip("#"))) <= level:
+                if _is_bib_group_heading(s):
+                    j += 1
+                    continue
+                break
+            if not s:
+                j += 1
+                continue
+            if _is_bib_group_heading(s):
+                j += 1
+                continue
+            form, _ = _parse_bib_item(s)
+            if form:
+                miss = 0
+            else:
+                miss += 1
+                if miss > 40:
+                    break
+            j += 1
+        items = []
+        for k in range(i + 1, j):
+            s = lines[k].strip()
+            if not s or s.startswith(">") or s.startswith("<"):
+                continue
+            form, item = _parse_bib_item(s)
+            if form:
+                items.append(dict(item, form=form, line=k + 1))
+        if items:                                   # 空节（只有标题没条目）不收
+            bib.append({"title": s0.lstrip("#").strip().strip("*").strip(),
+                        "line": i + 1, "where": _where_line(i),
+                        "items": items})
+        i = j
+
+    n_cn = sum(1 for b in bib for it in b["items"] if it["form"] == "cn")
+    n_pub = sum(1 for b in bib for it in b["items"] if it["pub"])
+    return {
+        "md": md_name, "md_sha256": md_sha256, "chars": len(text), "lines": n,
+        "tables": tables, "figures": figures, "bib": bib,
+        "stats": {"tables": len(tables),
+                  "figures": len(figures),
+                  "tbl_html": sum(1 for t in tables if t.get("kind") == "html"),
+                  "bib_sections": len(bib),
+                  "bib_items": sum(len(b["items"]) for b in bib),
+                  "bib_cn": n_cn, "bib_parsed_pub": n_pub},
+    }
+
+
+def inventory_section_md(inv, *, max_tables=120, max_figures=80, max_bib=600):
+    """把清单渲染成 00 的第七节（两路径共用）。"""
+    st = inv.get("stats", {})
+    out = ["## 七、图表与征引文献清单", ""]
+    out.append(f"> 表 {st.get('tables', 0)} 个（其中 HTML 表 {st.get('tbl_html', 0)} 个）· "
+               f"图 {st.get('figures', 0)} 幅 · 征引文献 {st.get('bib_items', 0)} 条"
+               f"（分 {st.get('bib_sections', 0)} 节，其中 {st.get('bib_parsed_pub', 0)} 条解析出出版项）。")
+    out.append("> 本清单是**位置索引**，不是内容摘要：表的内容在 03 对应页，书目条目按原文照录。")
+    out.append("")
+
+    # 7.1 表
+    out.append("### 7.1 表格")
+    out.append("")
+    if inv["tables"]:
+        out.append("| # | 页（phys/原书页） | 行×列 | 表头 | 表题 |")
+        out.append("|---|---|---|---|---|")
+        for k, t in enumerate(inv["tables"][:max_tables], 1):
+            # 「疑似错列」是**形态事实的判断**：列多（≥8）、行少（≤4）、且表头单元格超长（>40 字），
+            # 三样同时成立，几乎只能是原书合并单元格/竖排被 OCR 拉平成管道表（实测《东晋南朝
+            # 侨州郡县》第 17–21 表即此型，表头写满整段地名）。标出来是为了提醒：这些表不能
+            # 直接引用，须回原图看。不改 03，也不判「书错」。
+            bad = (t["cols"] >= 8 and t["rows"] <= 4 and t.get("hmax", 0) > 40)
+            flag = "" if t["has_sep"] else " ⚠️无表头线"
+            if bad:
+                flag += " ⚠️疑似错列"
+            out.append(f"| {k} | {t['where']} | {t['rows']}×{t['cols']}{flag} | "
+                       f"{esc_cell(t['header'])} | {esc_cell(t['caption'] or '—')} |")
+        if len(inv["tables"]) > max_tables:
+            out.append(f"| … | | | | 另 {len(inv['tables']) - max_tables} 个，见 `{INV_MD}` |")
+        if any((not t["has_sep"]) or (t["cols"] >= 8 and t["rows"] <= 4 and t.get("hmax", 0) > 40)
+               for t in inv["tables"]):
+            out.append("")
+            out.append("> 标记含义：「⚠️无表头线」= 缺 `|---|` 分隔行，可能不是表而是竖排文本被拉平；"
+                       "「⚠️疑似错列」= 列多、行少且表头单元格超长，多半是原书合并单元格／竖排被 OCR "
+                       "拉平成管道表，**引用前须回原图核对**。两者都只报形态事实，不判书错。")
+    else:
+        out.append("未识别到表格（本书正文无管道表/HTML 表；若书里确有表，多半 OCR 成图，见 7.2）。")
+    out.append("")
+
+    # 7.2 图
+    out.append("### 7.2 图")
+    out.append("")
+    if inv["figures"]:
+        shown = inv["figures"][:max_figures]
+        out.append("| # | 页（phys/原书页） | 文件 | 题注 / 邻近文本 |")
+        out.append("|---|---|---|---|")
+        for k, f in enumerate(shown, 1):
+            # 题注 > 有信息的 alt > 邻近文本。`alt="Image"` / `原表影像` 是 book_ocr 的默认值，
+            # 当题注用等于没写（实测《中国通史》49 幅图题注列全是「Image」）。
+            alt = f["alt"] if f["alt"] and f["alt"].lower() not in ("image", "img", "picture", "图片") else ""
+            note = f["caption"] or (alt and f"〔{alt}〕") or (f.get("near") and f"…{f['near']}") or "—"
+            out.append(f"| {k} | {f['where']} | `{esc_cell(f['path'])}` | {esc_cell(note)} |")
+        if len(inv["figures"]) > max_figures:
+            rest = inv["figures"][max_figures:]
+            by_page = defaultdict(int)
+            for f in rest:
+                by_page[f["where"]] += 1
+            dist = "、".join(f"{p}:{c}" for p, c in list(by_page.items())[:40])
+            out.append(f"| … | | | 另 {len(rest)} 幅（按页：{dist}{' …' if len(by_page) > 40 else ''}）|")
+        out.append("")
+        out.append("> 图文件是相对 03 所在目录的路径，核断链与补图见 §6.4 与 `check_book.py` 的图引用检查。")
+    else:
+        out.append("未识别到图引用（本书为纯文本交付，或图未嵌入 03）。")
+    out.append("")
+
+    # 7.3 征引文献
+    out.append("### 7.3 征引文献（作者引用的史料与论著）")
+    out.append("")
+    if inv["bib"]:
+        left = max_bib
+        for s in inv["bib"]:
+            out.append(f"**{esc_cell(s['title'])}**（{s['where']}，{len(s['items'])} 条）")
+            out.append("")
+            out.append("| # | 条目 | 作者 | 出版 |")
+            out.append("|---|---|---|---|")
+            for k, it in enumerate(s["items"][:max(0, left)], 1):
+                name = it["title"] or it["raw"][:70]
+                out.append(f"| {k} | {esc_cell(name)} | {esc_cell(it['author'] or '—')} | "
+                           f"{esc_cell(it['pub'] or it['year'] or '—')} |")
+            left -= len(s["items"])
+            if left <= 0:
+                out.append(f"| … | 其余条目超出本节显示上限（{max_bib} 条），见 `{INV_MD}` | | |")
+                break
+            out.append("")
+        out.append("")
+        out.append("> 书目条目按书末原文照录；作者/出版列解析自条目内的标点切分，"
+                   "解析不出即写「—」并保留原文——**空列不代表原书缺项**。")
+    else:
+        out.append("未识别到征引书目节（本书无此类章节，或标题未被 OCR 保留；"
+                   "书目本身可能是叙述式夹注，见 01 的脚注与引文）。")
+    out.append("")
+    return "\n".join(out) + "\n"
+
+
+def inventory_section(work, out_dir, prefix="", *, text=None):
+    """00 第七节的唯一入口。返回 (markdown, 是否需提示)。
+
+    两种用法，**优先现算**：
+      · `text` 给定（两路径 assemble 传刚生成的 03 正文）→ 现场抽取并落 `work/inventory.json`，
+        清单与本次 03 恒同步，不存在过期问题。这是默认路径——否则「先 assemble 才有 03、
+        先有 03 才能抽清单」会变成一个要跑两遍的死循环。
+      · `text` 未给（单独渲染/补跑前预览）→ 读已有 json，并核 03 指纹时效。
+
+    三态如实：① 既无 text 也无 json → 写明未抽取且给补跑命令（**不写「本书无图表」**）；
+             ② 有清单但 03 已改（指纹不符）→ 照常渲染并加时效告警（页号可能失准）；
+             ③ 正常 → 只渲染。
+    """
+    if text:
+        md_name = f"{prefix}03_带页码全文.md" if prefix else ""
+        sha = sha256_delivery03(out_dir, prefix) if os.path.isdir(out_dir) else ""
+        inv = build_inventory(text, md_name=md_name, md_sha256=sha)
+        try:
+            import json as _j                      # 与包内既有写法一致：局部导入，不进顶层
+            safe_write(os.path.join(work, INV_JSON),
+                       _j.dumps(inv, ensure_ascii=False, indent=1) + "\n")
+        except Exception as e:                  # noqa: BLE001 —— 落盘失败只影响补跑，不影响本节
+            print(f"  ⚠️ 清单 json 落盘失败（{e}）；00 第七节照常生成，但 10_inventory.py 补跑时需重抽。")
+        return inventory_section_md(inv), False
+
+    p = os.path.join(work, INV_JSON)
+    if not os.path.isfile(p):
+        return ("## 七、图表与征引文献清单\n\n"
+                f"本节未抽取：本次未运行 `{INV_SCRIPT}`（**不代表本书没有图表与征引书目**）。\n\n"
+                f"补跑：`python scripts/{INV_SCRIPT} --work <work> --out <交付目录>`，再重跑 assemble。\n"), True
+    try:
+        inv = read_json_cn(p)
+    except Exception as e:                      # noqa: BLE001 —— 坏文件只降级本节，不阻断交付
+        return (f"## 七、图表与征引文献清单\n\n清单文件读取失败（{e}），本节未生成；"
+                f"重跑 `{INV_SCRIPT}` 即可。\n"), True
+    body = inventory_section_md(inv)
+    warn = ""
+    cur = sha256_delivery03(out_dir, prefix) if os.path.isdir(out_dir) else ""
+    if cur and inv.get("md_sha256") and cur != inv["md_sha256"]:
+        warn = (f"\n> ⚠️ 本清单抽取自旧版 03（sha256 不符）：03 已改动，页号可能失准。"
+                f"重跑 `python scripts/{INV_SCRIPT} --work <work> --out <dir>` 后再 assemble。\n")
+    return body + warn, bool(warn)
+
+
 def sync_text_with_corrections(text, corr_files, *, work_dir=None):
     """把**已裁定的纠错台账**同步施加到派生文本（notes 编译后的 01/02 正文）。
 
@@ -2691,6 +3329,78 @@ def is_narrative(btype):
     if not btype:
         return True  # 缺省按叙事型处理（兼容旧 book_meta）
     return any(btype.strip().startswith(p) for p in NARRATIVE_TYPE_PREFIX)
+
+
+# ============================================================================
+# 章级类型覆写（book_meta.chapters[].type，可选）
+# ----------------------------------------------------------------------------
+# 为什么需要：书级类型管全书，管不了跨类型的章。实测《三国军事地理与攻防战略》
+# 第 2 章是官制/军府制度的沿革（④ 制度型），却被书级类型 ⑤ 地理型强制填
+# 「地形·关隘·要地」，把成都、公安、汉中当成关隘列——**格式合规、语义错，
+# 四道闸全查不出**（闸A 测可读性、闸B 测账目、闸C 测主张有据、覆盖率测有无漏）。
+#
+# 生效层级（三层，先看上层）：
+#   ① `chapters[].type`（本章类型）→ ② `book_meta.type`（书级类型）→ ③ 缺省
+#   缺省值随用途不同：02 形态判叙事型（is_narrative 缺省 True）、模板取 ⑥ 通史型。
+# ============================================================================
+
+# 11 类类号与名称（与 SKILL.md §4 类型索引表、references/book-type-output-templates.md 一致）
+TYPE_NAMES = {
+    "①": "事件/战役型", "②": "思想/理论型", "③": "人物/生平型", "④": "制度/沿革型",
+    "⑤": "地理/空间型", "⑥": "通史/断代型", "⑦": "方法论/史学型", "⑧": "编年/纪事型",
+    "⑨": "带注古籍型", "⑩": "文献选编/文集型", "⑪": "大事记/编年史型",
+}
+TYPE_CODES = list(TYPE_NAMES)
+
+
+def norm_book_type(v):
+    """把 `type` 值规范成「类号 + 空格 + 名称」；不可识别返回空串。
+
+    认三种写法：`④`（仅类号）、`④ 制度/沿革型`（法定写法）、`④制度/沿革型`（漏空格）。
+    名称不校验——允许 `④ 官制/军府型` 这类自定义副名，类号才是判据。
+    """
+    s = (v or "").strip()
+    if not s:
+        return ""
+    code = s[0]
+    if code not in TYPE_NAMES:
+        return ""
+    rest = s[1:].strip()
+    return f"{code} {rest}" if rest else f"{code} {TYPE_NAMES[code]}"
+
+
+def chapter_type(ch, book_type=""):
+    """取某章实际生效的类型：章级 `type` 优先，否则回退书级。返回规范串（可能为空）。"""
+    t = norm_book_type(ch.get("type") if isinstance(ch, dict) else "")
+    return t or norm_book_type(book_type)
+
+
+def chapter_type_overrides(chapters, book_type=""):
+    """列出**章级类型与书级不同**的章：[(no, name, 章级type)]。
+
+    「不同」按类号比，不比名称——名称为自定义副名时不算覆写，免得把
+    `⑤ 地理/空间型` 与 `⑤ 军事地理型` 当成两种类型分别派工。
+    """
+    base = norm_book_type(book_type)[:1]
+    out = []
+    for ch in chapters or []:
+        t = norm_book_type(ch.get("type") if isinstance(ch, dict) else "")
+        if t and t[:1] != base:
+            out.append((ch.get("no", 0), ch.get("name", ""), t))
+    return out
+
+
+def chapter_type_problems(chapters):
+    """校验章级 type 写法，返回 [(no, name, 原值)]。供 check_meta_keys 告警，不阻断。
+
+    只认类号开头；写「制度型」「④制度型」的后者可救（norm 能认），前者不能认——返回告警。
+    """
+    bad = []
+    for ch in chapters or []:
+        raw = (ch.get("type") or "").strip() if isinstance(ch, dict) else ""
+        if raw and not norm_book_type(raw):
+            bad.append((ch.get("no", 0), ch.get("name", ""), raw))
+    return bad
 
 
 # ============================================================================

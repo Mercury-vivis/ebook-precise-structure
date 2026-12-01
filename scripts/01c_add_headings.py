@@ -33,6 +33,10 @@
       --strip    反向：剥掉 struct 里所有行首 `#` 前缀（回退用）
 
 写盘走 `safe_write`（原子 + LF + 备份），另存快照 `work/_bak/fulltext_struct.before_headings.<ts>.txt`。
+
+**未命中清单**：`missed`（已有前缀或文本不一致）落盘 `work/headings_missed.json`，
+逐条给出期望文本／层级／phys 区间／未命中原因，供人对照补 `book_meta.headings` 后重跑。
+本脚本不设闸——missed 不改变退出码，但流程要求逐条处置完毕才进入 00f 定级与切章派工。
 """
 import argparse
 import os
@@ -40,14 +44,13 @@ import re
 import sys
 from datetime import datetime
 
-from _common import read_text_cn, read_json_cn, safe_write, derive_phys_ends
+from _common import read_text_cn, read_json_cn, safe_write, derive_phys_ends, norm_line
 
 ANCHOR_RE = re.compile(r"<<<PAGE[^>]*?phys=(\d+)[^>]*?>>>")
 
-
-def norm(s):
-    """归一：去全部空白（含全角空格）+ 去句末脚注号。"""
-    return re.sub(r"\(\d+\)", "", re.sub(r"[\s\u3000]+", "", s))
+# 比对归一的实现在 _common.norm_line（00g_mark_footnotes 共用同一把尺）。
+# 保留 `norm` 这个名字：本脚本内多处调用，且 test_01c 直接测 M.norm。
+norm = norm_line
 
 
 def split_blocks(lines):
@@ -99,7 +102,9 @@ def build_specs(meta, level_default):
 
 
 def plan_prefix(lines, specs):
-    """返回 ([(行号, 层级, 文本)], 未命中 spec 列表)。
+    """返回 (hits, missed)。hits=[(行号, 层级, 文本)]；
+    missed=[(spec, reason, phys_range)]，reason 为 already_prefixed / no_equal_line，
+    供 work/headings_missed.json 落盘，不改命中判定本身。
 
     一个锚块最多产出一处标题（`claimed`）：块内既可能首行就是标题，也可能标题在块中部；
     一旦该块定了一处，同块其他 spec 不再重复认领，避免「一篇多标」。
@@ -112,6 +117,7 @@ def plan_prefix(lines, specs):
         if not target:
             continue
         found = False
+        saw_prefixed = False       # 块内遇到已有 `#` 前缀（幂等跳过的那一行）
         for phys, s, e in blocks:
             if phys in claimed:
                 continue
@@ -129,6 +135,7 @@ def plan_prefix(lines, specs):
                 if raw.startswith("#"):
                     used.add(i)
                     claimed.add(phys)
+                    saw_prefixed = True
                     stop = True      # 幂等：该块已有前缀，本 spec 不再找
                     break
                 if norm(raw) == target:
@@ -141,8 +148,51 @@ def plan_prefix(lines, specs):
             if stop:
                 break
         if not found:
-            missed.append(sp)
+            # 落盘清单用：区分「本就有前缀（幂等，非问题）」与「文本不一致/未命中（需人核）」
+            reason = "already_prefixed" if saw_prefixed else "no_equal_line"
+            missed.append((sp, reason, phys_hint(sp)))
     return hits, missed
+
+
+def phys_hint(sp):
+    """未命中项的可核对范围：headings 是单页，chapters 是 phys_start~phys_end。"""
+    lo, hi = sp.get("lo"), sp.get("hi")
+    if lo is None:
+        return "全书（未限定 phys）"
+    return f"phys {lo}" if hi is None or hi == lo else f"phys {lo}-{hi}"
+
+
+def write_missed_manifest(work, missed, struct_p):
+    """把未命中清单落盘 work/headings_missed.json（不设闸：仅凭证，不改退出码）。
+
+    即使 missed 为空也落盘：空清单即「全部命中」的可交接凭证。
+    """
+    import json
+    from datetime import datetime
+    items = [{
+        "text": sp["text"],
+        "level": sp["level"],
+        "expected_range": hint,
+        "source": sp.get("tag", ""),
+        "reason": reason,
+        "action": "已有前缀，无需处理" if reason == "already_prefixed"
+                  else "核对 book_meta.headings/chapters 的文本与 phys，改正后重跑 01c",
+    } for sp, reason, hint in missed]
+    doc = {
+        "_meta": {
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "struct": os.path.basename(struct_p),
+            "note": "01c 未命中清单；already_prefixed=块内已有 #（幂等、非问题）；"
+                    "no_equal_line=归一后无等值行（需人工核对）。本清单不阻断流程，"
+                    "但流程要求逐条处置后再进入 00f 定级与切章派工。",
+        },
+        "total": len(items),
+        "pending": sum(1 for it in items if it["reason"] == "no_equal_line"),
+        "items": items,
+    }
+    out = os.path.join(work, "headings_missed.json")
+    safe_write(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    return out, doc["total"], doc["pending"]
 
 
 def main():
@@ -195,14 +245,16 @@ def main():
         else:
             lines[i] = "#" * lvl + " " + lines[i].lstrip()
     print(f"共加前缀 {len(hits)} 处 / 标题条目 {len(specs)} 条")
+    pending = [m for m in missed if m[1] == "no_equal_line"]
     if missed:
-        names = "、".join(m["text"] for m in missed[:8])
+        names = "、".join(m[0]["text"] for m in missed[:8])
         more = "…" if len(missed) > 8 else ""
-        print(f"⚠ {len(missed)} 条未在 struct 中按等值命中（多为已有前缀或文本不一致）：{names}{more}",
+        prefix_note = f"，其中 {len(pending)} 条需核对" if pending else "（均为已有前缀，非问题）"
+        print(f"⚠ {len(missed)} 条未在 struct 中按等值命中{prefix_note}：{names}{more}",
               file=sys.stderr)
 
     if args.dry_run:
-        print("（--dry-run，未写盘）")
+        print("（--dry-run，未写盘；headings_missed.json 也不落盘）")
         return
 
     bak_dir = os.path.join(work, "_bak")
@@ -212,7 +264,11 @@ def main():
         f.write(raw)
     safe_write(struct_p, "\n".join(lines))
     print(f"✅ 已写回 {struct_p}（快照 {bak}）")
-    print("ℹ 下一步：重跑 assemble（03 即带标题；闸B 应零差异），再重算交付指纹")
+
+    miss_path, total, n_pending = write_missed_manifest(work, missed, struct_p)
+    print(f"✅ 未命中清单：{miss_path}（{total} 条，其中需人工核对 {n_pending} 条）")
+    print("ℹ 下一步：逐条核对 headings_missed.json 的 pending 项（改 book_meta 后重跑 01c），"
+          "处置完再跑 00f 定级、切章派工；随后重跑 assemble 与 check_book")
 
 
 if __name__ == "__main__":

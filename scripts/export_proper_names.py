@@ -110,7 +110,14 @@ def collect_from_meta(work):
 
 
 def merge_into_lib(lib, candidates, book):
-    """把候选并回库（只并集、不覆盖）。返回 (新增条目, 追加错形数, 跳过数, 明细)。"""
+    """把候选并回库（只并集、不覆盖）。返回 (新增条目, 追加错形数, 跳过数, 明细)。
+
+    Q8（v5.0）起库是**规范档（authority file）**，不再只是「错形→正字」纠错库：
+    条目可带 `aliases`（异名：蒋介石/蒋中正/蒋委员长）、`identity`（身份一句）、
+    `first_seen`（首见页）。本函数对旧条目**补键而不改值**——已有 aliases 只做并集，
+    绝不覆盖（异名与错形是两种东西：错形是 OCR 误读，异名是同一实体的正式别称，
+    合并会让 02 专名索引把「蒋中正」登记成「蒋介石的错形」）。
+    """
     by_name = {n["name"]: n for n in lib["names"]}
     added, appended, skipped = [], [], 0
     for name, forms in sorted(candidates.items()):
@@ -124,6 +131,10 @@ def merge_into_lib(lib, candidates, book):
                 e["source"] = (e["source"] + " / " + book).strip(" /") if e["source"] else book
             if not new_forms:
                 skipped += 1
+            # 规范档键补齐（幂等）：旧条目缺键即补空值，已有值一律不动
+            e.setdefault("aliases", [])
+            e.setdefault("identity", "")
+            e.setdefault("first_seen", "")
             continue
         e = {
             "name": name,
@@ -132,6 +143,9 @@ def merge_into_lib(lib, candidates, book):
             # 防污染：新导出一律未确认，人工确认后才注入派工 brief
             "confirmed": False,
             "note": "",
+            "aliases": [],      # 异名（规范档）：人工确认后填，如 蒋中正/蒋委员长
+            "identity": "",     # 身份一句：如「国民党总裁、国民政府主席」
+            "first_seen": "",   # 首见页（原书页号），人工或脚本填
         }
         lib["names"].append(e)
         by_name[name] = e
