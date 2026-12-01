@@ -3,6 +3,7 @@
 > 本文件是 `SKILL.md` §3F 的全文展开，执行「批注类书籍」精读时必读。
 > **触发条件**：古籍汇校、脂评本、带批注的电子书（批注夹批/侧批/眉批插入正文），
 > 或用户要求区分批注与正文。
+> **归口**：本文件只管 `〖批〗/〖注〗` 标记体系。**脚注与正文的区分是另一套体系**（`> 〔注〕` 引用块，三路径必做），规范在 `SKILL.md` §3.11、操作细节在 `references/footnote-restore.md`；两处的 `注` 字不是同一件事。
 > 经验来源：《红楼梦脂评汇校本》精读（8,768 个图字占位符中 8,725 个为脂批版本/位置标记，3,892 个批注 span）。
 
 ## 3F.1 易用性筛选原则（只做真正影响正文的）
@@ -13,14 +14,14 @@
 |------|------------|---------|------|
 | **夹批/侧批/眉批** | 是 | **必须** `〖批〗` | 直接插入正文，严重打断阅读 |
 | 回前批/回后批 | 否（独立段落） | 不做 | 楷体+独立段落已自然区分 |
-| 脚注/尾注 | 上标号行内，内容文后 | 可选（低优先） | 上标①②③已自然区分，内容在独立段落 |
+| 脚注/尾注 | 上标号行内，内容文后 | **不在本体系标记** | 用 `> 〔注〕` 引用块，按 §3.11 恢复与标注（三路径必做）；本文件的 `〖注〗` 指版心内通栏小字注文，不指页末脚注 |
 | 引用/引文 | 否 | 不做 | 引号/缩进已区分 |
 | 题诗/题词 | 否 | 不做 | 居中/缩进独立段落 |
 | 凡例/整理说明 | 否 | 不做 | 独立章节，有明确标题 |
 | 插图/图注 | 否 | 不做 | 图片占位符已区分 |
 | 校改记号(某)[某] | 是 | 不做 | 原书的一部分，保留原样 |
 
-**结论**：默认仅标记**行内批注**（夹批/侧批/眉批）。其余类型不做特殊标识，避免过度标记影响阅读。
+**结论**：默认仅标记**行内批注**（夹批/侧批/眉批）与版心内通栏小字注文。其余类型不做特殊标识，避免过度标记影响阅读。**脚注的「不标」只针对本体系**，不代表脚注可以不与正文区分——那是 §3.11 的必做工序。
 
 ## 3F.2 标记体系
 
@@ -54,10 +55,10 @@ PDF 无 CSS 类，需依赖格式属性或坐标。各路径的格式信息获�
 |------|------|--------------|---------|
 | 路径一（有文字层 PDF） | `01a_raw.py --with-format` | 提取时用 `get_text("dict")` 保留字体/大小/颜色/坐标 → `fulltext_raw.jsonl` | 高——小字+红色=批注，缩进=引用 |
 | 路径一·重 OCR 变体（文字层劣化） | `01a_ocr.py`（重 OCR，**不属路径三**） | 重 OCR 时可保留 bbox 坐标 → `fulltext_raw.jsonl` | 中——坐标+字号推断 |
-| **路径三（PaddleOCR 三件套接入）** | `00_ingest_bookocr.py` 消费 `book_ocr.py` 预产出 | **格式信息在 Mercury 机 `book_ocr.py` 预产出端保留**：产出 `<名>_blocks.jsonl`（**行级**：每条 OCR 行一条，含 bbox/size/color/score）→ 接入时 `--format-jsonl` 转成 `fulltext_raw.jsonl` | 中——全书正文锚定 + 版心四界；六书实测见下 |
+| **路径三（PaddleOCR 三件套接入）** | `00_ingest_bookocr.py` 消费 `book_ocr.py` 预产出 | **格式信息在预产出端保留**：`book_ocr.py` / `vbook_ocr.py` **默认产出** `<名>_blocks.jsonl`（**行级**：每条 OCR 行一条，含 bbox/size/color/score；竖版另有 `note`/`comm`/`col`）→ 接入时 **默认消费**（`--no-format-jsonl` 关闭）转成 `fulltext_raw.jsonl` | 横版：中——全书正文锚定 + 版心四界；竖版：不做几何，走 00g 候选清单（见下） |
 | 简单文字层 | `01a_raw.py`（默认，不带格式） | 仅纯文本 | 低——只能靠语义识别 |
 
-**识别机制**：`preprocess_nonbody.py` PDF 模式按**全书正文锚定**分层——全书通栏行（宽≥页宽×40%）字号聚类，从大到小取第一个合格簇（行数≥2 或字数占比≥5%）的中位为正文锚，小字=字号<锚×0.8；版心四界（通栏行 P2/P98 横界、P5/P95 纵界）外小字→〖批〗，版心内小字→〖注〗。单页锚定在注占多数的页原理性失效（正文段末短行被通栏过滤剔出、字号分布连续），故全书定锚。
+**识别机制**：`preprocess_nonbody.py` PDF 模式按**全书正文锚定**分层——全书通栏行（宽≥页宽×40%）字号聚类，从大到小取第一个合格簇（行数≥2 或字数占比≥5%）的中位为正文锚，小字=字号<锚×0.8；版心四界（通栏行 P2/P98 横界、P5/P95 纵界）外小字→〖批〗，版心内小字→〖注〗。单页锚定在注占多数的页原理性失效（正文段末短行被通栏过滤剔出、字号分布连续），故全书定锚。该锚与四界由 `compute_frame()` 一处计算，`00g_mark_footnotes.py` 直接复用——判注的几何口径只此一份，改一处必须两边同改。
 
 > **实现注意（2026-10-16 踩坑）**：① ε-邻接字号聚类有**链式合并陷阱**——相邻差归簇会让 35→34→32→30→29→28 逐步滑成一片、正文簇与注文簇连体（间隔 0.08 时孙子锚落到 28），聚类间隔须按数据实测收紧（现 0.05）；② **合格簇**条件（行数≥2 或字数占比≥5%）防两类劫持——孤立装饰大字/短标签（单行短字跳过）、回目篇名大字；③ 版心界用全书**通栏行分位数**估计，勿用固定页宽/页高比例——段末短行贴版心内缘会被页宽比例误判页边，书眉页码会超出固定页顶线（老子实测 y1=173>8%）。
 
@@ -74,37 +75,44 @@ PDF 无 CSS 类，需依赖格式属性或坐标。各路径的格式信息获�
 
 **物理边界（不自动识别，属 Stage 3 精读按文本特征处理）**：
 1. **同视觉行大小字混排（嵌行夹批）**：OCR 检测层已把夹批小字与正文大字融进同一检测行（金圣叹本实测），任何下游粒度都无法恢复字号信号；
-2. **同字号整理本**（校记/转写批注行内，如脂校本）：无字号差异信号。EPUB 路径不受影响（CSS/语义三层法）。
+2. **同字号整理本**（校记/转写批注行内，如脂校本）：无字号差异信号。EPUB 路径不受影响（CSS/语义三层法）；
+3. **竖版排版**：横版判据全部建立在「一行宽远大于高」上，竖版一列宽约一个字。实测《春秋左传注》通栏行占比 0.0% → 几何零识别；《史记》第 1 册通栏仅 2.6%，判出的「注」几乎全是版权页 CIP。故 `detect_vertical()` 判为竖版时，`preprocess_nonbody.py` 按原文输出、不加标记，并提示改用 `00g_mark_footnotes.py` 出候选清单人工复核（吃上游 `comm`/`note` 语义信号 + 文本形态轨）。**宁可零标记，不可假标记**——把版权页标成注，比不标更有害。
 
-> **路径定义澄清**：路径三**不是**技能侧对 PDF 重扫描。路径三是**Mercury 机 `book_ocr.py`（PPStructureV3 + GPU）预产出三件套 → `00_ingest_bookocr.py` 接入 → 跳过 Stage 1+2 → 进入 Stage 3** 的流程（定义见 SKILL.md §0.3）。`01a_ocr.py` 是路径一在文字层缺失/劣化时的重 OCR 变体，不跳过 Stage 1+2。识别批注所需的格式信息，在路径三里**必须由 `book_ocr.py` 在预产出三件套时就保留**（产出 `<名>_blocks.jsonl`），接入端才能消费。
+**版式判定口径**：竖版 blocks 每块带 `note`/`comm`/`col` 实值（含 `note=false`、`col=0`），横版不带；`detect_vertical()` 据此判定，键值为 null 不算（与 `00_ingest_bookocr.py` 的「缺键 vs null」语义一致）。无实值字段时退回几何：文本块高/宽中位比 ≥3 判竖排。
+
+> **路径定义澄清**：路径三**不是**技能侧对 PDF 重扫描。路径三是**Mercury 机 `book_ocr.py`（PPStructureV3 + GPU）预产出三件套 → `00_ingest_bookocr.py` 接入 → 跳过 Stage 1+2 → 进入 Stage 3** 的流程（定义见 SKILL.md §0.3）。`01a_ocr.py` 是路径一在文字层缺失/劣化时的重 OCR 变体，不跳过 Stage 1+2。识别批注所需的格式信息，在路径三里由预产出端默认保留（`book_ocr.py` / `vbook_ocr.py` 默认产出 `<名>_blocks.jsonl`），接入端默认消费；`--no-with-format` 关掉产出时，本技能只能降级到文本形态轨。
 
 **路径选择**：有文字层的数字 PDF，增强路径一（`--with-format`）即可拿到格式信息，比 OCR 更准确更快；只有纯扫描件（无文字层）才走 `01a_ocr.py` 重 OCR 或路径三（三件套接入）。不是"高标准就走路径三"。
 
 **路径一增强**：`01a_raw.py --with-format` 用 PyMuPDF `get_text("dict")` 替代默认 `get_text()`，输出 `fulltext_raw.jsonl`，每行一个文本块，含 `text`/`font`/`size`/`color`/`bbox`/`phys`。
 
-**路径三增强**：`book_ocr.py` 预产出三件套时，额外输出 `<名>_blocks.jsonl`（**行级粒度**：块内按页级 OCR 行几何归属拆开，每行一条 `text`/`bbox`/`size`(行高)/`score`/`color` 记录；块级回退保底）；接入时 `00_ingest_bookocr.py --format-jsonl` 消费它，转成与路径一同构的 `fulltext_raw.jsonl`，供 `preprocess_nonbody.py` 识别批注。
+**路径三增强**：`book_ocr.py` / `vbook_ocr.py` 预产出三件套时**默认附带** `<名>_blocks.jsonl`（**行级粒度**：块内按页级 OCR 行几何归属拆开，每行一条 `text`/`bbox`/`size`/`score`/`color` 记录；块级回退保底），`--no-with-format` 可关；`00_ingest_bookocr.py` **默认消费**它（`--no-format-jsonl` 关闭），转成与路径一同构的 `fulltext_raw.jsonl`，供 `preprocess_nonbody.py` 识别批注、供 `00g_mark_footnotes.py` 判注。横版 `size`≈行高、竖版 `size`≈列高/字宽，语义不同但「越大字越大」方向一致，故「小值＝小字」对两者都成立；竖版另有 `note`/`comm`/`col`，接入端只在确有该键时透传，不补 null。
 
-## 3F.5 脚本入口：`preprocess_nonbody.py`
+## 3F.5 脚本入口：`preprocess_nonbody.py` / `00g_mark_footnotes.py`
 
 ```bash
+# ── 批注标记（preprocess_nonbody.py）──
 # EPUB 模式：扫描解包目录，输出修改后 HTML（供重新提取）
 python scripts/preprocess_nonbody.py --epub-dir <解包目录> --out-dir <标记后HTML目录>
-
 # EPUB 模式：直接输出带标记纯文本
 python scripts/preprocess_nonbody.py --epub-dir <解包目录> --text-out <输出.txt>
-
 # PDF 格式模式：读取带格式 JSONL，输出带标记文本
 python scripts/preprocess_nonbody.py --format-jsonl <fulltext_raw.jsonl> --text-out <输出.txt>
-
 # 自定义批注 CSS 类（覆盖默认关键词匹配）
 python scripts/preprocess_nonbody.py --epub-dir <解包目录> --annotation-classes small1,small2,small3
+
+# ── 脚注标注（00g_mark_footnotes.py，三路径必做，见 §3.11）──
+python scripts/00g_mark_footnotes.py --work <work>                 # 出候选 + 报告 + 裁决模板
+python scripts/00g_mark_footnotes.py --work <work> --check          # 校验裁决文件
+python scripts/00g_mark_footnotes.py --work <work> --apply          # 按裁决落 `> 〔注〕`
+python scripts/00g_mark_footnotes.py --work <work> --apply --strip  # 按台账逐字节回退
 ```
 
 **PDF 模式的格式来源（两条，都产出同构 `fulltext_raw.jsonl`）**：
 - **路径一**：`01a_raw.py <pdf> <work> --with-format` → 直接产出 `fulltext_raw.jsonl`
-- **路径三**：`book_ocr.py` 预产出三件套时额外产出 `<名>_blocks.jsonl`，接入时 `00_ingest_bookocr.py --bookocr-dir <三件套目录> --work <work> --format-jsonl` → 转成 `fulltext_raw.jsonl`
+- **路径三**：`book_ocr.py` 预产出三件套时默认产出 `<名>_blocks.jsonl`，接入时 `00_ingest_bookocr.py --bookocr-dir <三件套目录> --work <work>`（默认消费，`--no-format-jsonl` 关闭）→ 转成 `fulltext_raw.jsonl`
 
-**流程位置**：Stage 1（提取）之后、Stage 2（结构清洗）之前。EPUB 模式输出修改后 HTML，需重新跑 `01b_extract_epub.py` 提取；PDF 模式直接输出带标记文本，可作为 `fulltext_struct.txt` 的输入（或供 Stage 3 参考）。
+**流程位置**：`preprocess_nonbody.py` 在 Stage 1（提取）之后、Stage 2（结构清洗）之前；EPUB 模式输出修改后 HTML，需重新跑 `01b_extract_epub.py` 提取；PDF 模式直接输出带标记文本，可作为 `fulltext_struct.txt` 的输入（或供 Stage 3 参考）。`00g_mark_footnotes.py` 在 Stage 2 之后、切章派工之前，**且必须排在 `gen_footnote_restore.py` 之后**——恢复脚本按「页内已有 `> 〔注〕` 块数 ≥ 数据源该页条数」判重，先标注会让恢复静默漏掉被剥离的脚注。两者都只加 `> 〔注〕` 引用块，不构成 `〖批〗/〖注〗` 标记。
 
 **默认批注 CSS 类关键词**：`small`、`annotation`、`comment`、`marginal`、`interlinear`、`zhupi`、`note`（排除 `footnote`/`endnote`/`quote`/`caption`）。
 
@@ -116,3 +124,5 @@ python scripts/preprocess_nonbody.py --epub-dir <解包目录> --annotation-clas
 - [ ] 正文未被误标记（grep 抽查 `〖批〗` 前后上下文）
 - [ ] 03 中标记保留，未被 `strip_correction_traces` 误删
 - [ ] 00 总览中说明标记含义
+- [ ] 判为竖版的书：本脚本零标记，且已按 §3.11 跑 00g 出候选清单人工复核（不是「没识别」就算完）
+- [ ] 脚注区分的完成凭证齐备：`footnote_candidates.json` / `footnote_report.md` / `footnote_decisions.json`（全 `skip` 也落盘）/ `footnote_mark.json`；03 里 `> 〔注〕` 可见；完成判据见 §3.11
